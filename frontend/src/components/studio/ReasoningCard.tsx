@@ -1,4 +1,4 @@
-import { BookOpen, Eye, Mail, Palette, X } from "lucide-react";
+import { BookOpen, Eye, Mail, MessageSquarePlus, Palette, X } from "lucide-react";
 import type { EmailBlock, EmailEnvelope } from "../../types/models";
 
 export type ReasoningSelection =
@@ -10,6 +10,7 @@ interface ReasoningCardProps {
   selection: ReasoningSelection;
   envelope: EmailEnvelope | null;
   blocks: EmailBlock[];
+  onEditInChat: (target: { blockId: string; label: string }) => void;
   onClose: () => void;
 }
 
@@ -17,32 +18,45 @@ export function ReasoningCard({
   selection,
   envelope,
   blocks,
+  onEditInChat,
   onClose,
 }: ReasoningCardProps) {
   if (!selection) return null;
 
   if (selection.kind === "envelope" && envelope) {
     return (
-      <div className="border-t border-indigo-200 bg-indigo-50/40 px-4 py-3.5">
-        <div className="flex items-start justify-between gap-3">
+      <div className="border-b border-indigo-200 bg-indigo-50/60 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-indigo-950">
             <Mail className="h-4 w-4 text-indigo-600" />
-            Reasoning — Subject Line & Preheader
+            Why this Subject Line &amp; Preheader?
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-slate-700"
-            title="Close reasoning"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onEditInChat({ blockId: "__envelope__", label: "Subject Line & Preheader" })
+              }
+              className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+            >
+              <MessageSquarePlus className="h-3 w-3" />
+              Edit subject in chat
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-slate-700"
+              title="Close reasoning"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
         <p className="mt-2 text-xs leading-relaxed text-slate-700">
           {envelope.reasoning || "Aligned subject and preheader with the campaign goal and brand voice."}
         </p>
         {envelope.design_rules_applied.length > 0 && (
-          <div className="mt-2.5 flex flex-wrap gap-1.5">
+          <div className="mt-2 flex flex-wrap gap-1.5">
             {envelope.design_rules_applied.map((rule, i) => (
               <span
                 key={i}
@@ -64,7 +78,7 @@ export function ReasoningCard({
 
     return (
       <div className="border-t border-indigo-200 bg-indigo-50/40 px-4 py-3.5">
-        <div className="flex items-start justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <Eye className="h-4 w-4 text-indigo-600" />
             <span className="text-xs font-semibold text-indigo-950">
@@ -74,14 +88,26 @@ export function ReasoningCard({
               {block.block_id}
             </code>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-slate-700"
-            title="Close reasoning"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onEditInChat({ blockId: block.block_id, label: block.label })
+              }
+              className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+            >
+              <MessageSquarePlus className="h-3 w-3" />
+              Edit this section in chat
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-slate-700"
+              title="Close reasoning"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         <div className="mt-2.5 grid grid-cols-1 gap-3 md:grid-cols-2">

@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   Smartphone,
   Sparkles,
+  X,
 } from "lucide-react";
 import { getExportHtmlUrl } from "../../api/client";
 import type {
@@ -39,8 +40,11 @@ interface EmailPreviewPaneProps {
   onSelectVersion: (version: number) => void;
   verification: RenderVerificationResult | null;
   verifying: boolean;
+  verifyError: string | null;
   onVerifyRender: () => void;
+  onDismissVerification: () => void;
   onApplyFixPrompt: (prompt: string) => void;
+  onEditInChat: (target: { blockId: string; label: string }) => void;
 }
 
 const OVERLAY_STYLE = `
@@ -88,8 +92,11 @@ export function EmailPreviewPane({
   onSelectVersion,
   verification,
   verifying,
+  verifyError,
   onVerifyRender,
+  onDismissVerification,
   onApplyFixPrompt,
+  onEditInChat,
 }: EmailPreviewPaneProps) {
   const [viewMode, setViewMode] = useState<"desktop" | "mobile" | "html">("desktop");
   const [inspectMode, setInspectMode] = useState(true);
@@ -349,14 +356,14 @@ export function EmailPreviewPane({
                 onClick={onVerifyRender}
                 disabled={verifying || isStreaming}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                title="Render email in Chromium 600px/375px and run visual QA"
+                title="Renders the compiled HTML in real Chromium at 600px desktop and 375px mobile to check layout overflow, broken images, and visual brand alignment"
               >
                 {verifying ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
                 ) : (
                   <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
                 )}
-                Verify Render
+                {verifying ? "Checking..." : "Verify Render"}
               </button>
 
               <button
@@ -418,6 +425,17 @@ export function EmailPreviewPane({
         </div>
       )}
 
+      {/* Subject Reasoning expands immediately below the Subject bar so it is never missed */}
+      {selection?.kind === "envelope" && (
+        <ReasoningCard
+          selection={selection}
+          envelope={envelope}
+          blocks={blocks}
+          onEditInChat={onEditInChat}
+          onClose={() => setSelection(null)}
+        />
+      )}
+
       {/* Active Streaming Banner & Section Pills */}
       {(activeBlock || blocks.length > 0) && (
         <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 bg-slate-50/90 px-4 py-1.5">
@@ -458,8 +476,17 @@ export function EmailPreviewPane({
       )}
 
       {/* Visual Verification Feedback Banner (when run) */}
+      {verifyError && (
+        <div className="flex items-center justify-between gap-2 border-b border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-800">
+          <span>Render verification failed: {verifyError}</span>
+          <button type="button" onClick={onDismissVerification} className="text-rose-500 hover:text-rose-800">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {verification && (
-        <div className="border-b border-slate-200 bg-white px-4 py-2.5 text-xs">
+        <div className="border-b border-emerald-200 bg-emerald-50/40 px-4 py-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               {verification.qa_report.passed ? (
@@ -467,29 +494,45 @@ export function EmailPreviewPane({
               ) : (
                 <AlertTriangle className="h-4 w-4 text-amber-600" />
               )}
-              <span className="font-semibold text-slate-800">
-                Render Check: Desktop overflow {verification.desktop_overflow_px}px · Mobile{" "}
-                {verification.mobile_overflow_px}px · Broken images {verification.broken_image_count}
+              <span className="font-semibold text-slate-900">Chromium Render QA:</span>
+              <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-700">
+                Desktop 600px: {verification.desktop_overflow_px === 0 ? "OK (0px overflow)" : `${verification.desktop_overflow_px}px overflow`}
+              </span>
+              <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-700">
+                Mobile 375px: {verification.mobile_overflow_px <= 4 ? "OK" : `${verification.mobile_overflow_px}px overflow`}
+              </span>
+              <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-700">
+                Broken images: {verification.broken_image_count}
               </span>
               {verification.visual_audit && (
-                <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700">
+                <span className="rounded-full bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-800">
                   Visual Brand Fit: {verification.visual_audit.visual_score_1_to_5}/5
                 </span>
               )}
             </div>
-            {verification.visual_audit?.suggested_fix_prompt && (
+            <div className="flex items-center gap-1.5">
+              {verification.visual_audit?.suggested_fix_prompt && (
+                <button
+                  type="button"
+                  onClick={() => onApplyFixPrompt(verification.visual_audit!.suggested_fix_prompt!)}
+                  className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  Apply Visual Fix
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => onApplyFixPrompt(verification.visual_audit!.suggested_fix_prompt!)}
-                className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+                onClick={onDismissVerification}
+                className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-slate-700"
+                title="Close render QA report"
               >
-                <Sparkles className="h-3 w-3" />
-                Apply Visual Fix
+                <X className="h-3.5 w-3.5" />
               </button>
-            )}
+            </div>
           </div>
           {verification.visual_audit?.summary && (
-            <p className="mt-1 text-slate-600">{verification.visual_audit.summary}</p>
+            <p className="mt-1.5 text-slate-700">{verification.visual_audit.summary}</p>
           )}
         </div>
       )}
@@ -540,13 +583,16 @@ export function EmailPreviewPane({
         )}
       </div>
 
-      {/* Selected Section / Envelope Reasoning Drawer */}
-      <ReasoningCard
-        selection={selection}
-        envelope={envelope}
-        blocks={blocks}
-        onClose={() => setSelection(null)}
-      />
+      {/* Selected Section Reasoning Drawer */}
+      {selection?.kind === "block" && (
+        <ReasoningCard
+          selection={selection}
+          envelope={envelope}
+          blocks={blocks}
+          onEditInChat={onEditInChat}
+          onClose={() => setSelection(null)}
+        />
+      )}
 
       {/* Compact Deterministic QA Footer Bar */}
       {qaReport && (

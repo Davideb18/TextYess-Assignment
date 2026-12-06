@@ -117,7 +117,8 @@ export function StudioScreen({
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
 
   const [prompt, setPrompt] = useState("");
-  const [selectedModel, setSelectedModel] = useState("gemini-4-hydrogen");
+  const [selectedModel, setSelectedModel] = useState("auto");
+  const [chatTarget, setChatTarget] = useState<{ blockId: string; label: string } | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const [liveThought, setLiveThought] = useState("");
   const [liveStatus, setLiveStatus] = useState("");
@@ -129,9 +130,11 @@ export function StudioScreen({
 
   const [verification, setVerification] = useState<RenderVerificationResult | null>(null);
   const [verifying, setVerifying] = useState(false);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Load sessions for the brand
   useEffect(() => {
@@ -215,21 +218,30 @@ export function StudioScreen({
     const content = (textOverride ?? prompt).trim();
     if (!content || !sessionId || isStreaming) return;
 
+    const activeTarget = textOverride ? null : chatTarget;
+    const displayContent = activeTarget
+      ? `[Only ${activeTarget.label}] ${content}`
+      : content;
+
     setPrompt("");
+    setChatTarget(null);
     setError(null);
     setIsStreaming(true);
     setLiveThought("");
-    setLiveStatus("Thinking...");
+    setLiveStatus(
+      activeTarget ? `Updating ${activeTarget.label}...` : "Thinking..."
+    );
     setActiveBlock(null);
     setRecentlyUpdatedBlockIds([]);
     setLiveConflictNotes([]);
     setVerification(null);
+    setVerifyError(null);
 
     const optimisticUserMsg: ChatMessage = {
       id: `temp_${Date.now()}`,
       session_id: sessionId,
       role: "user",
-      content,
+      content: displayContent,
       email_version: null,
       trace: null,
       created_at: new Date().toISOString(),
@@ -243,7 +255,7 @@ export function StudioScreen({
     try {
       await streamStudioMessage(
         sessionId,
-        content,
+        displayContent,
         selectedModel,
         (eventName, data) => {
           if (eventName === "turn.started") {
@@ -316,7 +328,8 @@ export function StudioScreen({
             setError(String(data.message || "Streaming error occurred."));
           }
         },
-        controller.signal
+        controller.signal,
+        activeTarget?.blockId
       );
     } catch (err) {
       if ((err as Error).name !== "AbortError") {
@@ -339,15 +352,21 @@ export function StudioScreen({
   const handleVerifyRender = async () => {
     if (!sessionId) return;
     setVerifying(true);
+    setVerifyError(null);
     try {
       const res = await verifySessionEmail(sessionId, selectedVersion ?? undefined, true);
       setVerification(res);
       setQaReport(res.qa_report);
     } catch (err) {
-      setError((err as Error).message || "Render verification failed.");
+      setVerifyError((err as Error).message || "Render verification failed.");
     } finally {
       setVerifying(false);
     }
+  };
+
+  const handleEditSectionInChat = (target: { blockId: string; label: string }) => {
+    setChatTarget(target);
+    requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
   return (
@@ -531,7 +550,23 @@ export function StudioScreen({
             }}
             className="space-y-2"
           >
+            {chatTarget && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs text-indigo-900">
+                <span>
+                  Editing only: <strong>{chatTarget.label}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setChatTarget(null)}
+                  className="rounded p-0.5 text-indigo-500 hover:bg-white hover:text-indigo-900"
+                  title="Clear section target"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
             <textarea
+              ref={textareaRef}
               rows={2}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
@@ -542,9 +577,11 @@ export function StudioScreen({
                 }
               }}
               placeholder={
-                blocks.length === 0
-                  ? `Describe an email for ${brand.brand_name}...`
-                  : "Ask for a surgical edit (e.g. 'Make it 30% and add urgency')..."
+                chatTarget
+                  ? `Describe how to edit "${chatTarget.label}"...`
+                  : blocks.length === 0
+                    ? `Describe an email for ${brand.brand_name}...`
+                    : "Ask for a surgical edit (e.g. 'Make it 30% and add urgency')..."
               }
               disabled={isStreaming}
               className="w-full resize-none rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none disabled:bg-slate-50"
@@ -555,10 +592,11 @@ export function StudioScreen({
                 onChange={(e) => setSelectedModel(e.target.value)}
                 disabled={isStreaming}
                 className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-600 focus:outline-none"
-                title="Select Gemini model for this turn"
+                title="Auto Cascade uses Flash-Lite (high/low thinking) for speed and automatically escalates to Gemini 4 Hydrogen if repair is needed"
               >
-                <option value="gemini-4-hydrogen">gemini-4-hydrogen (fast / default)</option>
-                <option value="gemini-4-carbon">gemini-4-carbon (deep reasoning)</option>
+                <option value="auto">Auto Cascade · Flash-Lite (fast)</option>
+                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (deep / slower)</option>
+                <option value="gemini-4-carbon">Gemini 4 Carbon (flagship / slowest)</option>
               </select>
 
               {isStreaming ? (
@@ -604,8 +642,14 @@ export function StudioScreen({
             onSelectVersion={handleSelectVersion}
             verification={verification}
             verifying={verifying}
+            verifyError={verifyError}
             onVerifyRender={handleVerifyRender}
+            onDismissVerification={() => {
+              setVerification(null);
+              setVerifyError(null);
+            }}
             onApplyFixPrompt={(fixPrompt) => handleSend(fixPrompt)}
+            onEditInChat={handleEditSectionInChat}
           />
         )}
       </div>

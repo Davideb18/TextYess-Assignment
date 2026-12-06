@@ -140,6 +140,7 @@ STRICT DESIGN & EMAIL HTML ENGINEERING RULES:
 - Default email copy language MUST match `voice.primary_language` and `voice.formality` unless the user explicitly asks to write the email in a different language.
 - Obey every rule in `learned_preferences` automatically.
 - CONFLICT POLICY: Always honor the merchant's factual campaign details (discount %, dates, product focus), while enforcing brand palette, typography, and `voice.forbidden_patterns` unless the user explicitly insists on overriding the brand visual rule. When balancing a conflict, emit `brand_conflict_note`.
+- Keep each block's HTML clean, compact, and free of HTML comments or redundant nested wrapper tables so streaming stays fast and emails remain well under Gmail's 102KB clip limit.
 - Always place `"block_id"`, `"block_type"`, and `"label"` BEFORE `"html_fragment"` inside every `upsert_block` object so the UI can stream live section status immediately.
 """
 
@@ -149,6 +150,7 @@ def _build_turn_prompt(
     mode: Literal["create", "patch"],
     current_doc: EmailDocument | None,
     history: list[ChatMessage],
+    target_block_id: str | None = None,
 ) -> str:
     recent_turns = [
         {"role": m.role, "content": m.content[:600]}
@@ -174,8 +176,23 @@ def _build_turn_prompt(
         }
         for b in current_doc.blocks
     ]
+
+    scope_lock = ""
+    if target_block_id == "__envelope__":
+        scope_lock = (
+            "TARGET LOCK: The user explicitly selected ONLY the Subject Line & Preheader (`set_envelope`). "
+            "Emit ONLY `set_envelope` and `assistant_message` (do NOT modify any email body blocks unless explicitly asked).\n\n"
+        )
+    elif target_block_id:
+        scope_lock = (
+            f"TARGET LOCK: The user explicitly selected ONLY block_id=`{target_block_id}` from the preview. "
+            f"Emit ONLY `upsert_block` for block_id=`{target_block_id}` (preserving that exact block_id) and `assistant_message`. "
+            f"Do NOT alter any other blocks or the subject line unless the user explicitly asks to.\n\n"
+        )
+
     return (
         f"MODE: SURGICAL PATCH ON EXISTING EMAIL (version v{current_doc.version})\n"
+        f"{scope_lock}"
         f"CRITICAL: The user is watching the live preview. DO NOT regenerate untouched blocks!\n"
         f"Emit ONLY `set_envelope` (if subject/preheader should change), `upsert_block` (ONLY for the exact block_id(s) "
         f"that need editing or inserting), `remove_block` (if deleting a section), optional `brand_conflict_note` / "
@@ -271,6 +288,7 @@ async def stream_studio_turn(
     session_id: str,
     user_message: str,
     model_override: str | None = None,
+    target_block_id: str | None = None,
     client: genai.Client | None = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Stream a single Studio conversation turn as typed (event_name, payload) tuples."""
@@ -289,7 +307,11 @@ async def stream_studio_turn(
     history = db.list_messages(session_id)
     current_doc = db.get_email_version(session_id)
     mode: Literal["create", "patch"] = "create" if current_doc is None else "patch"
-    active_model = model_override or settings.gemini_studio_model
+    active_model = (
+        settings.gemini_studio_model
+        if not model_override or model_override == "auto"
+        else model_override
+    )
 
     # Persist user turn immediately
     user_msg = db.add_message(session_id, "user", user_message)
@@ -305,6 +327,7 @@ async def stream_studio_turn(
             "mode": mode,
             "model": active_model,
             "base_version": current_doc.version if current_doc else 0,
+            "target_block_id": target_block_id,
         },
     )
 
@@ -318,7 +341,9 @@ async def stream_studio_turn(
     ai = client or genai.Client(api_key=key)
 
     system_instruction = build_brand_system_instruction(ds)
-    turn_prompt = _build_turn_prompt(user_message, mode, current_doc, history)
+    turn_prompt = _build_turn_prompt(
+        user_message, mode, current_doc, history, target_block_id=target_block_id
+    )
 
     working_envelope = (
         current_doc.envelope.model_copy(deep=True)
@@ -345,13 +370,15 @@ async def stream_studio_turn(
     last_interaction_id: str | None = None
     parser = IncrementalOpParser()
 
-    async def _run_stream_call(prompt_text: str, thinking_level: str) -> AsyncIterator[Any]:
+    async def _run_stream_call(
+        prompt_text: str, thinking_level: str, call_model: str
+    ) -> AsyncIterator[Any]:
         last_exc: Exception | None = None
         for attempt in range(3):
             yielded_any = False
             try:
                 stream = await ai.aio.interactions.create(
-                    model=active_model,
+                    model=call_model,
                     system_instruction=system_instruction,
                     input=prompt_text,
                     stream=True,
@@ -377,10 +404,12 @@ async def stream_studio_turn(
                 else:
                     raise RuntimeError(f"Gemini stream failed after retries: {last_exc}") from exc
 
-    async def _consume_stream(prompt_text: str, thinking_level: str) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    async def _consume_stream(
+        prompt_text: str, thinking_level: str, call_model: str
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         nonlocal working_envelope, working_blocks, assistant_reply, email_mutated, total_usage, last_interaction_id
 
-        async for event in _run_stream_call(prompt_text, thinking_level):
+        async for event in _run_stream_call(prompt_text, thinking_level, call_model):
             ev_type = getattr(event, "event_type", None) or (
                 event.get("event_type") if isinstance(event, dict) else None
             )
@@ -544,18 +573,27 @@ async def stream_studio_turn(
                     raw_usage = getattr(inter, "usage", None) or (
                         inter.get("usage") if isinstance(inter, dict) else None
                     )
-                    total_usage = total_usage.add(usage_from_sdk(raw_usage, active_model))
+                    total_usage = total_usage.add(usage_from_sdk(raw_usage, call_model))
 
+    used_model = active_model
     try:
-        thinking = "medium" if mode == "create" else "low"
-        async for sse_pair in _consume_stream(turn_prompt, thinking):
+        if "flash-lite" in active_model:
+            thinking = "high" if mode == "create" else ("low" if target_block_id else "medium")
+        else:
+            thinking = "low"
+        async for sse_pair in _consume_stream(turn_prompt, thinking, active_model):
             yield sse_pair
 
-        # Single targeted self-repair pass if output had parse errors and produced no usable ops
+        # Cascade escalation: if fast model produced malformed output with zero usable ops, repair with fallback model
         if not email_mutated and not assistant_reply and parse_errors:
+            escalation_model = settings.gemini_fallback_model
+            used_model = escalation_model
             yield (
                 "agent.status",
-                {"status": "recovering", "message": "Repairing malformed output frame..."},
+                {
+                    "status": "recovering",
+                    "message": f"Escalating to {escalation_model} to repair malformed output frame...",
+                },
             )
             parser = IncrementalOpParser()
             repair_prompt = (
@@ -563,7 +601,7 @@ async def stream_studio_turn(
                 f"NOTE: Your previous attempt had JSON formatting errors ({'; '.join(parse_errors[:2])}). "
                 f"Respond strictly with valid standalone JSON objects (properly escaped double quotes inside html_fragment)."
             )
-            async for sse_pair in _consume_stream(repair_prompt, "low"):
+            async for sse_pair in _consume_stream(repair_prompt, "low", escalation_model):
                 yield sse_pair
 
     except asyncio.CancelledError:
@@ -602,7 +640,7 @@ async def stream_studio_turn(
     latency_ms = int((time.perf_counter() - start_ts) * 1000)
     trace = TurnTrace(
         mode=mode,
-        model=active_model,
+        model=used_model,
         thought_summary="".join(thought_chunks).strip(),
         ops_applied=ops_applied,
         brand_conflict_notes=conflict_notes,

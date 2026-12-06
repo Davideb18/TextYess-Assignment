@@ -30,6 +30,7 @@ class CreateSessionRequest(BaseModel):
 class StudioMessageRequest(BaseModel):
     message: str
     model: str | None = None
+    target_block_id: str | None = None
 
 
 @router.post("/sessions", response_model=SessionSummary)
@@ -94,6 +95,7 @@ async def stream_session_message(
             session_id=session_id,
             user_message=payload.message.strip(),
             model_override=payload.model,
+            target_block_id=payload.target_block_id,
         ):
             if await request.is_disconnected():
                 break

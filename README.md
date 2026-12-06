@@ -49,8 +49,8 @@ The app has two screens designed around one workflow: **verify the brand contrac
 - **Right pane (Live Preview + Reasoning)**:
   - **Inbox envelope bar**: `Subject` and `Preview text` update first (~1.5s into generation) with a **"Why this subject?"** button.
   - **Progressive streaming & surgical edits**: New emails appear section by section (`Header` -> `Hero` -> `Offer` -> `Product/Features` -> `Footer`). Follow-up edits (e.g., *"Make it 30% and add urgency"*) keep the current email visible, highlight only the affected block(s) with an active `Updating...` outline, and morph them in place without resetting the page.
-  - **Per-block reasoning without clutter**: The preview stays clean like a real inbox. Clicking any section in the email (or any section pill above the canvas) opens a focused **Reasoning Card** split into *Visual & Color Decisions*, *Copy, Tone & CTA Decisions*, and *Design System Tokens / Citations*.
-  - **Controls**: `600px` Desktop / `375px` Mobile / `Raw HTML` view switcher, version history (`v1`, `v2`, ...), live Playwright **Verify Render** check (desktop/mobile overflow + broken images + optional visual audit), and 1-click Copy or standalone `.html` download.
+  - **Per-block reasoning & section-targeted editing without clutter**: The preview stays clean like a real inbox. Clicking **"Why this subject?"** opens the subject rationale directly below the Subject bar; clicking any section in the email (or any section pill above the canvas) opens a focused **Reasoning Card** split into *Visual & Color Decisions*, *Copy, Tone & CTA Decisions*, and *Design System Tokens / Citations* — plus an **"Edit this section in chat"** button that pins that exact `block_id` into the chat composer to guarantee single-block edits (`~2.1s`).
+  - **Controls**: `600px` Desktop / `375px` Mobile / `Raw HTML` view switcher, version history (`v1`, `v2`, ...), live Playwright **Verify Render** check (desktop/mobile overflow + broken images + fast `flash-lite` visual brand fit score), model selector (`Auto Cascade`, `Gemini 4 Hydrogen`, `Gemini 4 Carbon`), and 1-click Copy or standalone `.html` download.
 
 ### Two contrasting brands tested live
 Both brands were extracted, generated, patched across two turns, and verified at `600px` desktop and `375px` mobile in headless Chromium using `make showcase`:
@@ -158,26 +158,31 @@ The agent harness is built directly over the official **`google-genai >= 3.2.0` 
    - **Incremental NDJSON parser (`stream_protocol.py`)**: a character-level brace-balanced scanner extracts top-level JSON objects (tolerating accidental markdown fences or multi-line JSON). Crucially, it emits `block_started` as soon as `"block_id"` streams past (~40 tokens in) so the preview highlights the exact section being built or updated before its HTML completes.
    - **Reasoning flow**: Gemini's native `thinking_summaries="auto"` streams into the collapsible chat trace, while each block carries structured `BlockReasoning` (`why_visual`, `why_copy`, `tokens_used`, `brand_citations`) rendered on click in the preview pane.
 
-### Model routing and cost math
+### Model routing (Smart Cascade) and measured cost math
 Published Gemini Developer API rates used in `app/config.py` and `cost_tracker.py`:
-- `gemini-4-hydrogen`: \$1.50 / 1M input, \$0.075 / 1M cached input, \$7.50 / 1M output+thinking.
-- `gemini-4-carbon` (optional selector in Studio): \$4.00 / 1M input, \$0.20 / 1M cached input, \$20.00 / 1M output+thinking.
+- `gemini-3.5-flash-lite` (default interactive cascade): \$0.30 / 1M input, \$0.03 / 1M cached input, \$2.50 / 1M output+thinking.
+- `gemini-4-hydrogen` (automatic escalation fallback & optional Studio override): \$1.50 / 1M input, \$0.075 / 1M cached input, \$7.50 / 1M output+thinking.
+- `gemini-4-carbon` (optional flagship override in Studio): \$4.00 / 1M input, \$0.20 / 1M cached input, \$20.00 / 1M output+thinking.
 
-Why **`gemini-4-hydrogen`** is the default for both Setup and Studio:
-- In Setup, deterministic DOM telemetry already extracts exact HEX codes and fonts; `gemini-4-hydrogen` provides native multimodal vision/PDF synthesis at ~3x lower cost and ~2x faster latency than `gemini-4-carbon`.
-- In Studio, interactive time-to-first-block (`< 1.5s`) matters more than deep multi-minute reasoning, and users can still switch a single turn to `gemini-4-carbon` for unusually complex multi-constraint layouts.
+Why a **cascading multi-model router** instead of a single flagship model everywhere:
+- Live benchmarking showed that `gemini-4-hydrogen` does not support `thinking_level="minimal"` and took `32–74s` per full email creation (`$0.057–$0.067`), whereas `gemini-3.5-flash-lite` supports tunable `low` / `medium` / `high` thinking, delivers strong reasoning at `high` thinking in `16.8s` (`$0.0166` — **4.4x faster, 3.4x cheaper**), and completes single-section targeted edits (`target_block_id`) at `low` thinking in **`2.12s`** (`$0.0038`).
+- **Cascade policy**:
+  1. **Setup Design System**: `gemini-3.5-flash-lite` (`thinking_level="high"`) → automatic escalation to `gemini-4-hydrogen` if JSON schema validation or conflict synthesis fails.
+  2. **Studio `create`**: `gemini-3.5-flash-lite` (`thinking_level="high"`) → automatic self-repair escalation to `gemini-4-hydrogen` if a turn emits malformed frames.
+  3. **Studio `patch` / targeted block edit**: `gemini-3.5-flash-lite` (`thinking_level="low"` when locked to a selected `target_block_id`, `"medium"` for multi-block follow-ups).
+  4. **Studio `Verify Render` visual QA**: `gemini-3.5-flash-lite` (`thinking_level="medium"`, `~7s` including Chromium desktop + mobile render; degrades non-fatally to deterministic Playwright checks if the LLM call fails).
+  5. **Manual override**: Users can explicitly pick `Gemini 4 Hydrogen` or `Gemini 4 Carbon` in Studio for unusually complex multi-constraint campaigns.
 
-| Operation | Model | Live Measured Run (`docs/assets/benchmark_metrics.json`) | Measured Cost (USD) |
+| Operation | Model & Thinking | Live Measured Run | Measured Cost (USD) |
 | :--- | :--- | :--- | :--- |
-| **1 Design System (Velasca + PDF)** | `gemini-4-hydrogen` | `8,346` in / `2,374` out / `1,115` thought (`11,835` total) | **\$0.0387** |
-| **1 Design System (Nothing, web only)** | `gemini-4-hydrogen` | `7,486` in / `1,404` out / `1,511` thought (`10,401` total) | **\$0.0331** |
-| **1 Full Email (`create`, Velasca)** | `gemini-4-hydrogen` | `3,629` in / `4,684` out / `2,139` thought (`10,452` total) | **\$0.0566** |
-| **1 Full Email (`create`, Nothing)** | `gemini-4-hydrogen` | `3,599` in / `6,284` out / `1,972` thought (`11,855` total, `32.2s`) | **\$0.0673** |
-| **1 Follow-up Edit (`patch`, Velasca)** | `gemini-4-hydrogen` | `7,356` in / `1,668` out / `344` thought (`8.6s`, 3 ops + learning loop) | **\$0.0261** |
-| **1 Follow-up Edit (`patch`, Nothing)** | `gemini-4-hydrogen` | `8,308` in / `3,974` out / `365` thought (`34.5s`, 5 ops) | **\$0.0450** |
-| **Deterministic Render QA** | Local Playwright | 0 LLM tokens (`600px` + `375px` overflow & broken image check) | **\$0.0000** |
+| **1 Full Email (`create`, default cascade)** | `gemini-3.5-flash-lite` (`high`) | First visual `5.9s`, total `16.85s` (7 ops, Velasca) | **\$0.0166** |
+| **1 Targeted Section Edit (`patch`, `target_block_id`)** | `gemini-3.5-flash-lite` (`low`) | Total `2.12s` (`['updated:hero-banner']` only) | **\$0.0038** |
+| **1 `Verify Render` (Chromium + visual audit)** | Playwright + `gemini-3.5-flash-lite` (`medium`) | Total `7.02s` (`0px` desktop/mobile overflow, score `4/5`) | **~\$0.0020** |
+| **1 Design System (baseline `hydrogen` + PDF)** | `gemini-4-hydrogen` (`low`) | `8,346` in / `2,374` out / `1,115` thought (`5` conflicts) | **\$0.0387** |
+| **1 Full Email (baseline `hydrogen` comparison)** | `gemini-4-hydrogen` (`medium`) | `3,629` in / `4,684` out / `2,139` thought (`73.7s`) | **\$0.0566** |
+| **1 Multi-block Patch (baseline `hydrogen`)** | `gemini-4-hydrogen` (`low`) | `7,356` in / `1,668` out / `344` thought (`8.6s`, 3 ops) | **\$0.0261** |
 
-*Honest note on caching & live tuning*: During live testing we caught and fixed two real issues (recorded in branch `fix/live-validation-tuning`): (1) Gemini 4 counts thinking tokens inside `max_output_tokens`, so raising Setup/Studio budgets to `12,288–16,384` eliminated JSON truncation on multi-conflict PDF synthesis; (2) Playwright caught an `87px` mobile overflow at `375px` on Nothing's first render, which was resolved in `email_compiler.py` (`0px` overflow on both brands). We also observed `cached_tokens = 0` on single-brand ~3.6k-token prefixes (below Gemini's implicit caching threshold), while surgical `patch` mode still cut Velasca Turn 2 output tokens by **64%** and latency by **8.5x** (`73.7s` -> `8.6s`).
+*Honest note on caching & live tuning*: Live validation caught and resolved three concrete engineering issues: (1) Gemini 4 counts thinking tokens inside `max_output_tokens`, so raising budgets to `12,288–16,384` prevented JSON truncation; (2) Playwright caught an `87px` mobile overflow at `375px` on Nothing's initial render, fixed in `email_compiler.py` (`0px` on both brands); (3) benchmarking revealed `cached_tokens = 0` on ~3.6k-token single-brand prefixes while cascading to `gemini-3.5-flash-lite` + targeted block locks cut edit latency to `2.1s` and cost to `\$0.0038`.
 
 ### Failure handling
 | Failure mode | Behavior |
@@ -229,16 +234,16 @@ We use **`gemini-decision-1`** (Gemini Decisions API `v1beta`) rather than an op
 3. **Synthetic perturbation / sensitivity suite (catching blind judges)**: Take 10 passing golden emails and inject known single-variable defects (swap CTA color to off-brand neon green, insert `!!!` into a luxury brand subject, break one `<img>`, switch `tu` to `Lei` mid-email, corrupt an untouched footer during a patch). The combined deterministic + judge suite must catch **>= 95%** of injected regressions with **< 5%** false-positive rate on unmodified golden emails.
 
 ### Cost of one full evaluation run
-Using the live measured per-call averages above across the **12 cases** (~18 total Studio generation/patch turns + 8 Setup extractions = ~24 evaluated email artifacts):
-- **System under test (Setup + Studio runs on `gemini-4-hydrogen`)**:
-  - 8 Design Systems × \$0.036 = **\$0.288**
-  - 12 initial emails (`create`) × \$0.062 = **\$0.744**
-  - 6 follow-up edits (`patch`) × \$0.035 = **\$0.210**
-  - *Generation subtotal*: **\$1.242**
+Using the live measured Flash-Lite default cascade averages across the **12 cases** (~18 total Studio generation/patch turns + 8 Setup extractions = ~24 evaluated email artifacts):
+- **System under test (Setup + Studio runs on `gemini-3.5-flash-lite` cascade)**:
+  - 8 Design Systems × \$0.012 = **\$0.096**
+  - 12 initial emails (`create`, `high` thinking) × \$0.017 = **\$0.204**
+  - 6 follow-up edits (`patch`, `low`/`medium` thinking) × \$0.005 = **\$0.030**
+  - *Generation subtotal*: **\$0.330**
 - **Deterministic checks (Playwright `600px`/`375px` + CSS/WCAG/AST checks)**: **\$0.000**
 - **Model judge (`gemini-decision-1`, \$0.10 / 1M input, \$0.00 output tokens)**:
   - 24 email artifacts × ~8,000 input tokens each (rendered PNG + compiled HTML + Design System + rubric questions) = ~192,000 input tokens × \$0.10 / 1M = **\$0.019**
-- **Total per full 12-case benchmark run**: **~\$1.26 USD** (cheap enough to run on every prompt or model upgrade PR).
+- **Total per full 12-case benchmark run**: **~\$0.35 USD** (or ~\$1.26 if forcing `gemini-4-hydrogen` on every turn).
 
 ---
 

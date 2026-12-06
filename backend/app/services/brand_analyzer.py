@@ -249,11 +249,20 @@ async def synthesize_design_system(
         last_error: Exception | None = None
         interaction: Any = None
         draft: DesignSystemDraft | None = None
+        used_model = active_model
 
-        for attempt in range(3):
+        # Cascade strategy: primary fast model with high thinking -> escalate to fallback model on validation/API failure
+        cascade_plan: list[tuple[str, str, int]] = [
+            (active_model, "high" if "flash-lite" in active_model else "low", 12288),
+            (active_model, "medium" if "flash-lite" in active_model else "low", 16384),
+            (settings.gemini_fallback_model, "low", 16384),
+        ]
+
+        for attempt, (attempt_model, attempt_thinking, max_tok) in enumerate(cascade_plan):
             try:
+                used_model = attempt_model
                 interaction = await ai.aio.interactions.create(
-                    model=active_model,
+                    model=attempt_model,
                     system_instruction=BRAND_SYSTEM_INSTRUCTION,
                     input=input_blocks,
                     response_format={
@@ -263,8 +272,8 @@ async def synthesize_design_system(
                     },
                     generation_config={
                         "temperature": 0.2,
-                        "max_output_tokens": 12288 if attempt == 0 else 16384,
-                        "thinking_level": "low",
+                        "max_output_tokens": max_tok,
+                        "thinking_level": attempt_thinking,
                     },
                     store=False,
                 )
@@ -273,15 +282,15 @@ async def synthesize_design_system(
                 break
             except Exception as exc:
                 last_error = exc
-                if attempt < 2:
+                if attempt < len(cascade_plan) - 1:
                     await asyncio.sleep(1.0 * (attempt + 1))
                 else:
-                    raise RuntimeError(f"Gemini brand synthesis failed after retries: {exc}") from exc
+                    raise RuntimeError(f"Gemini brand synthesis failed after cascade retries: {exc}") from exc
 
         if interaction is None or draft is None:
             raise RuntimeError(f"Brand synthesis produced no response: {last_error}")
 
-        usage = usage_from_sdk(getattr(interaction, "usage", None), active_model)
+        usage = usage_from_sdk(getattr(interaction, "usage", None), used_model)
     finally:
         for fname in uploaded_gemini_files:
             try:
@@ -333,6 +342,6 @@ async def synthesize_design_system(
         wcag_cta_contrast=cta_contrast,
         extraction_cost_usd=usage.estimated_cost_usd,
         extraction_tokens=usage.total_tokens,
-        extraction_model=active_model,
+        extraction_model=used_model,
     )
     return ds, usage

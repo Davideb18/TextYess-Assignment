@@ -29,9 +29,10 @@ class Settings(BaseSettings):
     )
 
     gemini_api_key: str = ""
-    gemini_brand_model: str = "gemini-4-hydrogen"
-    gemini_studio_model: str = "gemini-4-hydrogen"
-    gemini_qa_model: str = "gemini-4-hydrogen"
+    gemini_brand_model: str = "gemini-3.5-flash-lite"
+    gemini_studio_model: str = "gemini-3.5-flash-lite"
+    gemini_qa_model: str = "gemini-3.5-flash-lite"
+    gemini_fallback_model: str = "gemini-4-hydrogen"
 
     host: str = "127.0.0.1"
     port: int = 8000

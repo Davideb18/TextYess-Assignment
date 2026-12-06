@@ -206,14 +206,19 @@ export async function streamStudioMessage(
   message: string,
   model: string | undefined,
   onEvent: SseHandler,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  targetBlockId?: string
 ): Promise<void> {
   await consumeSseStream(
     `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message, model }),
+      body: JSON.stringify({
+        message,
+        model,
+        target_block_id: targetBlockId ?? null,
+      }),
       signal,
     },
     onEvent

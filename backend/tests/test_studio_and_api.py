@@ -15,7 +15,11 @@ from app.schemas.design_system import (
     TypographySpec,
     VoiceProfile,
 )
-from app.services.studio_agent import build_brand_system_instruction, stream_studio_turn
+from app.services.studio_agent import (
+    _build_turn_prompt,
+    build_brand_system_instruction,
+    stream_studio_turn,
+)
 
 
 def _seed_brand(db: Database) -> DesignSystem:
@@ -268,3 +272,36 @@ def test_fastapi_routes_and_export(tmp_path) -> None:
         state = client.get(f"/api/sessions/{sess_id}")
         assert state.status_code == 200
         assert state.json()["current_document"] is None
+
+
+def test_target_block_id_injects_strict_scope_lock(tmp_path) -> None:
+    db = Database(str(tmp_path / "target_lock.db"))
+    brand = _seed_brand(db)
+    sess = db.create_session(brand.brand_id)
+    from app.schemas.email_document import EmailBlock, EmailEnvelope
+    from app.services.email_compiler import compile_email_document
+
+    doc = compile_email_document(
+        EmailEnvelope(subject_line="Original"),
+        [
+            EmailBlock(
+                block_id="hero-main",
+                block_type="hero",
+                label="Hero",
+                html_fragment="<table><tr><td>Hero</td></tr></table>",
+            )
+        ],
+        brand,
+    )
+    db.save_email_version(sess.session_id, doc)
+
+    block_prompt = _build_turn_prompt(
+        "Shorten headline", "patch", doc, [], target_block_id="hero-main"
+    )
+    assert "TARGET LOCK" in block_prompt
+    assert "block_id=`hero-main`" in block_prompt
+
+    env_prompt = _build_turn_prompt(
+        "Make subject punchier", "patch", doc, [], target_block_id="__envelope__"
+    )
+    assert "Subject Line & Preheader" in env_prompt

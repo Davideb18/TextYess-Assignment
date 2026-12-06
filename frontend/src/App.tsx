@@ -119,7 +119,7 @@ export function App() {
             </span>
           ) : (
             <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] text-slate-600">
-              {health?.studio_model || "gemini-4-hydrogen"}
+              {health?.studio_model || "gemini-3.5-flash-lite"}
             </span>
           )}
         </div>
