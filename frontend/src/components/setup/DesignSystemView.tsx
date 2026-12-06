@@ -54,6 +54,17 @@ function sourceLabel(src: SourceType): string {
   }
 }
 
+function formalityLabel(lang: string, formality: DesignSystem["voice"]["formality"]): string {
+  const code = (lang || "en").toLowerCase();
+  if (formality === "informal_tu") {
+    return code === "it" ? "Informale (tu)" : code === "fr" ? "Informel (tu)" : "Casual / Direct";
+  }
+  if (formality === "formal_lei_vous") {
+    return code === "it" ? "Formale (Lei)" : code === "fr" ? "Formel (vous)" : "Formal";
+  }
+  return "Neutral";
+}
+
 function sourceBadgeClass(src: SourceType): string {
   switch (src) {
     case "user_override":
@@ -205,8 +216,9 @@ export function DesignSystemView({
               <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium uppercase text-slate-600">
                 {draft.palette.theme_mode} theme
               </span>
-              <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium uppercase text-slate-600">
-                {draft.voice.primary_language} · {draft.voice.formality.replace("_", " ")}
+              <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                {draft.voice.primary_language.toUpperCase()} ·{" "}
+                {formalityLabel(draft.voice.primary_language, draft.voice.formality)}
               </span>
               <span
                 className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${
@@ -398,22 +410,22 @@ export function DesignSystemView({
                     />
                   </label>
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="truncate text-xs font-medium text-slate-800">{label}</span>
+                    <div className="text-xs font-medium text-slate-800">{label}</div>
+                    <div className="mt-0.5 flex items-center justify-between gap-1">
+                      <input
+                        type="text"
+                        value={token.hex}
+                        onChange={(e) => updateColor(key, e.target.value)}
+                        className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-slate-600 focus:text-slate-900 focus:outline-none"
+                      />
                       <span
-                        className={`rounded border px-1.5 py-0.2 text-[10px] font-medium ${sourceBadgeClass(
+                        className={`shrink-0 rounded border px-1 py-0.2 text-[9px] font-medium ${sourceBadgeClass(
                           token.source
                         )}`}
                       >
                         {sourceLabel(token.source)}
                       </span>
                     </div>
-                    <input
-                      type="text"
-                      value={token.hex}
-                      onChange={(e) => updateColor(key, e.target.value)}
-                      className="mt-0.5 w-full bg-transparent font-mono text-xs text-slate-600 focus:text-slate-900 focus:outline-none"
-                    />
                   </div>
                 </div>
               );

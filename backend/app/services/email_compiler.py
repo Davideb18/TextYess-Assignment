@@ -175,6 +175,13 @@ def sanitize_and_harden_block(
                     el["src"] = inlined
 
             el["border"] = "0"
+            if el.get("width"):
+                try:
+                    w_val = int(str(el.get("width")).replace("px", "").strip())
+                    if w_val > 320:
+                        el["style"] = f"width:100%;max-width:{w_val}px;{str(el.get('style', ''))}"
+                except ValueError:
+                    pass
             existing_style = str(el.get("style", "")).strip()
             additions = []
             if "display:" not in existing_style.lower():
@@ -328,6 +335,13 @@ def compile_email_document(
       .email-container {{
         width: 100% !important;
         max-width: 100% !important;
+      }}
+      .email-container table {{
+        max-width: 100% !important;
+      }}
+      .email-container img {{
+        max-width: 100% !important;
+        height: auto !important;
       }}
       .stack-col, .stack-column {{
         display: block !important;

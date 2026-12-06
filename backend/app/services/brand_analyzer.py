@@ -248,6 +248,7 @@ async def synthesize_design_system(
         schema = build_gemini_json_schema(DesignSystemDraft)
         last_error: Exception | None = None
         interaction: Any = None
+        draft: DesignSystemDraft | None = None
 
         for attempt in range(3):
             try:
@@ -262,11 +263,13 @@ async def synthesize_design_system(
                     },
                     generation_config={
                         "temperature": 0.2,
-                        "max_output_tokens": 4096,
-                        "thinking_level": "medium",
+                        "max_output_tokens": 12288 if attempt == 0 else 16384,
+                        "thinking_level": "low",
                     },
                     store=False,
                 )
+                raw_json = _strip_json_fences(interaction.output_text or "")
+                draft = DesignSystemDraft.model_validate_json(raw_json)
                 break
             except Exception as exc:
                 last_error = exc
@@ -275,11 +278,9 @@ async def synthesize_design_system(
                 else:
                     raise RuntimeError(f"Gemini brand synthesis failed after retries: {exc}") from exc
 
-        if interaction is None:
+        if interaction is None or draft is None:
             raise RuntimeError(f"Brand synthesis produced no response: {last_error}")
 
-        raw_json = _strip_json_fences(interaction.output_text or "")
-        draft = DesignSystemDraft.model_validate_json(raw_json)
         usage = usage_from_sdk(getattr(interaction, "usage", None), active_model)
     finally:
         for fname in uploaded_gemini_files:

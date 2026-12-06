@@ -357,7 +357,7 @@ async def stream_studio_turn(
                     stream=True,
                     generation_config={
                         "temperature": 0.45 if mode == "create" else 0.25,
-                        "max_output_tokens": 8192,
+                        "max_output_tokens": 16384 if mode == "create" else 12288,
                         "thinking_level": thinking_level,
                         "thinking_summaries": "auto",
                     },
