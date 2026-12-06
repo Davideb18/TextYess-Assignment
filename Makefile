@@ -1,4 +1,4 @@
-.PHONY: run dev test test-backend test-frontend lint clean
+.PHONY: run dev test test-backend test-frontend lint showcase clean
 
 run:
 	./run.sh
@@ -20,6 +20,9 @@ test-frontend:
 
 lint:
 	cd backend && uv run ruff check app tests
+
+showcase:
+	cd backend && uv run python ../scripts/capture_showcase.py
 
 clean:
 	rm -rf backend/.pytest_cache backend/.ruff_cache frontend/dist
