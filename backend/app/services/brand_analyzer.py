@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 import uuid
-from typing import Any, Optional
+from typing import Any
 
 from google import genai
 from pydantic import BaseModel
@@ -142,7 +142,7 @@ def _strip_json_fences(raw_text: str) -> str:
     return text
 
 
-def _get_genai_client(api_key: Optional[str] = None) -> genai.Client:
+def _get_genai_client(api_key: str | None = None) -> genai.Client:
     key = api_key or settings.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
     if not key:
         raise RuntimeError(
@@ -155,8 +155,8 @@ async def synthesize_design_system(
     harvest: WebsiteHarvestResult,
     documents: list[ParsedDocument],
     *,
-    client: Optional[genai.Client] = None,
-    model: Optional[str] = None,
+    client: genai.Client | None = None,
+    model: str | None = None,
 ) -> tuple[DesignSystem, TokenUsage]:
     """Run multimodal Gemini synthesis and deterministic post-processing into DesignSystem."""
     active_model = model or settings.gemini_brand_model
@@ -246,7 +246,7 @@ async def synthesize_design_system(
                     )
 
         schema = build_gemini_json_schema(DesignSystemDraft)
-        last_error: Optional[Exception] = None
+        last_error: Exception | None = None
         interaction: Any = None
 
         for attempt in range(3):

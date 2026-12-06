@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-from typing import Any, Optional
 
 from google import genai
 from pydantic import BaseModel, Field
@@ -22,7 +21,7 @@ class VisualAuditFeedback(BaseModel):
     visual_score_1_to_5: int = Field(ge=1, le=5)
     on_brand: bool
     summary: str
-    suggested_fix_prompt: Optional[str] = None
+    suggested_fix_prompt: str | None = None
     issues: list[str] = Field(default_factory=list)
 
 
@@ -32,9 +31,9 @@ class RenderVerificationResult(BaseModel):
     mobile_overflow_px: int = 0
     broken_image_count: int = 0
     rendered_height_px: int = 0
-    screenshot_data_uri: Optional[str] = None
-    visual_audit: Optional[VisualAuditFeedback] = None
-    audit_usage: Optional[TokenUsage] = None
+    screenshot_data_uri: str | None = None
+    visual_audit: VisualAuditFeedback | None = None
+    audit_usage: TokenUsage | None = None
 
 
 async def verify_email_render(
@@ -42,7 +41,7 @@ async def verify_email_render(
     ds: DesignSystem,
     *,
     include_visual_audit: bool = False,
-    client: Optional[genai.Client] = None,
+    client: genai.Client | None = None,
 ) -> RenderVerificationResult:
     """Render compiled HTML in headless Chromium to catch overflow and broken images."""
     from playwright.async_api import async_playwright
@@ -52,7 +51,7 @@ async def verify_email_render(
     mobile_overflow = 0
     broken_imgs = 0
     rendered_height = 0
-    screenshot_b64: Optional[str] = None
+    screenshot_b64: str | None = None
 
     # Inline any local uploaded assets as data URIs so Playwright renders them cleanly from about:blank
     renderable_html = compile_email_document(
@@ -125,8 +124,8 @@ async def verify_email_render(
             )
         )
 
-    visual_audit: Optional[VisualAuditFeedback] = None
-    audit_usage: Optional[TokenUsage] = None
+    visual_audit: VisualAuditFeedback | None = None
+    audit_usage: TokenUsage | None = None
 
     if include_visual_audit and screenshot_b64:
         key = settings.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")

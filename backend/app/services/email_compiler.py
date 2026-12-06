@@ -7,7 +7,6 @@ import html as html_lib
 import mimetypes
 import re
 from pathlib import Path
-from typing import Optional
 
 import css_inline
 from bs4 import BeautifulSoup, Comment, Tag
@@ -23,7 +22,7 @@ STYLE_BG_RE = re.compile(r"background(?:-color)?\s*:\s*([^;\"']+)", re.IGNORECAS
 GMAIL_CLIP_LIMIT_BYTES = 102 * 1024
 
 
-def _parse_css_color(raw: str) -> Optional[str]:
+def _parse_css_color(raw: str) -> str | None:
     if not raw:
         return None
     token = raw.strip().split()[0].strip()
@@ -44,7 +43,7 @@ def _build_asset_lookup(ds: DesignSystem) -> dict[str, str]:
     return lookup
 
 
-def _inline_local_upload_as_data_uri(url: str) -> Optional[str]:
+def _inline_local_upload_as_data_uri(url: str) -> str | None:
     if not url.startswith("/api/assets/"):
         return None
     filename = url.removeprefix("/api/assets/").strip("/")
@@ -100,11 +99,11 @@ def sanitize_and_harden_block(
     ds: DesignSystem,
     *,
     standalone_export: bool = False,
-) -> tuple[str, list[QAIssue], int, Optional[float]]:
+) -> tuple[str, list[QAIssue], int, float | None]:
     """Sanitize a single block HTML fragment, enforce verified assets, and inspect contrast."""
     issues: list[QAIssue] = []
     broken_replaced = 0
-    min_contrast: Optional[float] = None
+    min_contrast: float | None = None
     verified_lookup = _build_asset_lookup(ds)
 
     soup = BeautifulSoup(block.html_fragment or "", "lxml")
@@ -236,7 +235,7 @@ def compile_email_document(
     width = ds.layout.email_width_px or 600
     all_issues: list[QAIssue] = []
     total_broken_replaced = 0
-    global_min_contrast: Optional[float] = None
+    global_min_contrast: float | None = None
     rendered_rows: list[str] = []
 
     for block in blocks:

@@ -7,7 +7,8 @@ import json
 import os
 import time
 import uuid
-from typing import Any, AsyncIterator, Literal, Optional
+from collections.abc import AsyncIterator
+from typing import Any, Literal
 
 from google import genai
 
@@ -146,7 +147,7 @@ STRICT DESIGN & EMAIL HTML ENGINEERING RULES:
 def _build_turn_prompt(
     user_message: str,
     mode: Literal["create", "patch"],
-    current_doc: Optional[EmailDocument],
+    current_doc: EmailDocument | None,
     history: list[ChatMessage],
 ) -> str:
     recent_turns = [
@@ -269,8 +270,8 @@ async def stream_studio_turn(
     db: Database,
     session_id: str,
     user_message: str,
-    model_override: Optional[str] = None,
-    client: Optional[genai.Client] = None,
+    model_override: str | None = None,
+    client: genai.Client | None = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Stream a single Studio conversation turn as typed (event_name, payload) tuples."""
     start_ts = time.perf_counter()
@@ -341,11 +342,11 @@ async def stream_studio_turn(
     email_mutated = False
     parse_errors: list[str] = []
     total_usage = TokenUsage(model=active_model)
-    last_interaction_id: Optional[str] = None
+    last_interaction_id: str | None = None
     parser = IncrementalOpParser()
 
     async def _run_stream_call(prompt_text: str, thinking_level: str) -> AsyncIterator[Any]:
-        last_exc: Optional[Exception] = None
+        last_exc: Exception | None = None
         for attempt in range(3):
             yielded_any = False
             try:
@@ -571,8 +572,8 @@ async def stream_studio_turn(
         yield ("error", {"message": str(exc)})
         return
 
-    final_doc: Optional[EmailDocument] = current_doc
-    saved_version: Optional[int] = current_doc.version if current_doc else None
+    final_doc: EmailDocument | None = current_doc
+    saved_version: int | None = current_doc.version if current_doc else None
 
     if email_mutated and working_blocks:
         compiled = compile_email_document(

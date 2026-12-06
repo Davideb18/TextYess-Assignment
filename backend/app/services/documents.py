@@ -10,7 +10,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
 
 from bs4 import BeautifulSoup
 from PIL import Image, UnidentifiedImageError
@@ -35,8 +35,8 @@ class ParsedDocument:
     raw_bytes: bytes = b""
     extracted_text: str = ""
     extracted_styles: dict = field(default_factory=dict)
-    asset: Optional[BrandAsset] = None
-    image_b64: Optional[str] = None
+    asset: BrandAsset | None = None
+    image_b64: str | None = None
 
     def to_summary(self) -> SourceDocumentSummary:
         if self.doc_type == "brand_guideline_pdf":
@@ -184,7 +184,7 @@ def parse_brand_image(
     filename: str,
     raw_bytes: bytes,
     *,
-    uploads_dir: Optional[str] = None,
+    uploads_dir: str | None = None,
 ) -> ParsedDocument:
     if len(raw_bytes) > settings.max_image_bytes:
         raise ValueError(f"Image '{filename}' exceeds {settings.max_image_bytes // (1024 * 1024)}MB limit.")
@@ -199,9 +199,7 @@ def parse_brand_image(
     width, height = img.size
     fmt = (img.format or "PNG").upper()
     ext_map = {"PNG": ".png", "JPEG": ".jpg", "JPG": ".jpg", "WEBP": ".webp"}
-    mime_map = {"PNG": "image/png", "JPEG": "image/jpeg", "JPG": "image/jpeg", "WEBP": "image/webp"}
     ext = ext_map.get(fmt, ".png")
-    mime_type = mime_map.get(fmt, "image/png")
 
     # Persist local copy so email preview can reference it cleanly
     target_dir = Path(uploads_dir or settings.uploads_dir)
@@ -252,10 +250,10 @@ def parse_brand_image(
 
 def parse_uploaded_file(
     filename: str,
-    content_type: Optional[str],
+    content_type: str | None,
     raw_bytes: bytes,
     *,
-    uploads_dir: Optional[str] = None,
+    uploads_dir: str | None = None,
 ) -> ParsedDocument:
     lower = (filename or "").lower()
     ctype = (content_type or "").lower()

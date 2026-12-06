@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Literal, Optional
+from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -49,7 +49,7 @@ class EmailBlock(BaseModel):
 class QAIssue(BaseModel):
     severity: Literal["error", "warning", "info"]
     code: str
-    block_id: Optional[str] = None
+    block_id: str | None = None
     message: str
 
 
@@ -58,8 +58,8 @@ class QAReport(BaseModel):
     email_width_px: int = 600
     inline_css_applied: bool = True
     broken_images_replaced: int = 0
-    min_contrast_ratio: Optional[float] = None
-    horizontal_overflow_px: Optional[int] = None
+    min_contrast_ratio: float | None = None
+    horizontal_overflow_px: int | None = None
     issues: list[QAIssue] = Field(default_factory=list)
 
 
@@ -70,7 +70,7 @@ class EmailDocument(BaseModel):
     compiled_html: str = ""
     qa_report: QAReport = Field(default_factory=QAReport)
     updated_at: str = Field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+        default_factory=lambda: datetime.now(UTC).isoformat()
     )
 
 
@@ -90,10 +90,10 @@ class ChatMessage(BaseModel):
     session_id: str
     role: Literal["user", "assistant"]
     content: str
-    email_version: Optional[int] = None
-    trace: Optional[TurnTrace] = None
+    email_version: int | None = None
+    trace: TurnTrace | None = None
     created_at: str = Field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+        default_factory=lambda: datetime.now(UTC).isoformat()
     )
 
 
@@ -110,5 +110,5 @@ class SessionStateResponse(BaseModel):
     session: SessionSummary
     brand: dict
     messages: list[ChatMessage]
-    current_document: Optional[EmailDocument] = None
+    current_document: EmailDocument | None = None
     versions: list[int] = Field(default_factory=list)

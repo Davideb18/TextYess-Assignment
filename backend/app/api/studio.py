@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import AsyncIterator, Optional
+from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -29,7 +29,7 @@ class CreateSessionRequest(BaseModel):
 
 class StudioMessageRequest(BaseModel):
     message: str
-    model: Optional[str] = None
+    model: str | None = None
 
 
 @router.post("/sessions", response_model=SessionSummary)
@@ -49,7 +49,7 @@ def list_brand_sessions(brand_id: str, request: Request) -> list[SessionSummary]
 def get_session_state(
     session_id: str,
     request: Request,
-    version: Optional[int] = Query(default=None),
+    version: int | None = Query(default=None),
 ) -> SessionStateResponse:
     db = _get_db(request)
     session = db.get_session(session_id)
@@ -110,7 +110,7 @@ async def stream_session_message(
 def export_standalone_html(
     session_id: str,
     request: Request,
-    version: Optional[int] = Query(default=None),
+    version: int | None = Query(default=None),
 ) -> HTMLResponse:
     db = _get_db(request)
     session = db.get_session(session_id)
@@ -135,7 +135,7 @@ def export_standalone_html(
 async def verify_session_email(
     session_id: str,
     request: Request,
-    version: Optional[int] = Query(default=None),
+    version: int | None = Query(default=None),
     include_visual_audit: bool = Query(default=True),
 ) -> RenderVerificationResult:
     db = _get_db(request)

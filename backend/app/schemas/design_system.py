@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
-from typing import Literal, Optional
+from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -71,7 +71,7 @@ class PaletteSpec(BaseModel):
 class TypographySpec(BaseModel):
     heading_font: str
     body_font: str
-    web_font_import_url: Optional[str] = None
+    web_font_import_url: str | None = None
     email_safe_heading_stack: str = "Georgia, 'Times New Roman', serif"
     email_safe_body_stack: str = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif"
     heading_weight: str = "600"
@@ -131,8 +131,8 @@ class BrandAsset(BaseModel):
     role: Literal["logo", "hero", "product", "lifestyle", "other"] = "other"
     url: str
     alt_text: str = ""
-    width: Optional[int] = None
-    height: Optional[int] = None
+    width: int | None = None
+    height: int | None = None
     source: SourceType = "live_website"
     verified: bool = True
 
@@ -143,7 +143,7 @@ class LearnedPreference(BaseModel):
     category: Literal["copy", "visual", "structure", "subject", "cta"] = "copy"
     learned_from_prompt: str = ""
     created_at: str = Field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+        default_factory=lambda: datetime.now(UTC).isoformat()
     )
 
 
@@ -192,22 +192,22 @@ class DesignSystem(DesignSystemDraft):
     extraction_tokens: int = 0
     extraction_model: str = "gemini-4-hydrogen"
     created_at: str = Field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+        default_factory=lambda: datetime.now(UTC).isoformat()
     )
     updated_at: str = Field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+        default_factory=lambda: datetime.now(UTC).isoformat()
     )
 
 
 class DesignSystemPatchRequest(BaseModel):
     """Editable subset of DesignSystem updatable by the user before Studio."""
 
-    brand_name: Optional[str] = None
-    tagline: Optional[str] = None
-    brand_summary: Optional[str] = None
-    palette: Optional[PaletteSpec] = None
-    typography: Optional[TypographySpec] = None
-    button_style: Optional[ButtonStyleSpec] = None
-    layout: Optional[LayoutStyleSpec] = None
-    voice: Optional[VoiceProfile] = None
-    conflicts: Optional[list[SourceConflict]] = None
+    brand_name: str | None = None
+    tagline: str | None = None
+    brand_summary: str | None = None
+    palette: PaletteSpec | None = None
+    typography: TypographySpec | None = None
+    button_style: ButtonStyleSpec | None = None
+    layout: LayoutStyleSpec | None = None
+    voice: VoiceProfile | None = None
+    conflicts: list[SourceConflict] | None = None

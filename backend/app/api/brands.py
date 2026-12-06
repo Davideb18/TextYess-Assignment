@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import AsyncIterator, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -57,7 +57,7 @@ async def extract_brand_stream(
     db = _get_db(request)
 
     # Read uploaded files up-front before returning StreamingResponse (UploadFile closes after handler exits)
-    uploaded_payloads: list[tuple[str, Optional[str], bytes]] = []
+    uploaded_payloads: list[tuple[str, str | None, bytes]] = []
     for f in files:
         if not f.filename:
             continue

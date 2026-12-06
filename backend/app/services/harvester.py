@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import base64
 import io
-import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -235,7 +234,7 @@ class WebsiteHarvestResult:
     telemetry: dict[str, Any] = field(default_factory=dict)
     assets: list[BrandAsset] = field(default_factory=list)
     navigation_links: list[dict[str, str]] = field(default_factory=list)
-    screenshot_b64: Optional[str] = None
+    screenshot_b64: str | None = None
     warnings: list[str] = field(default_factory=list)
 
 
@@ -284,7 +283,7 @@ def _compress_screenshot(png_bytes: bytes) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _looks_like_bot_challenge(title: str, body_text: str, status_code: Optional[int]) -> bool:
+def _looks_like_bot_challenge(title: str, body_text: str, status_code: int | None) -> bool:
     if status_code in (403, 429, 503):
         return True
     combined = f"{title} {body_text[:1000]}".lower()
@@ -310,7 +309,7 @@ async def _harvest_with_playwright(url: str) -> WebsiteHarvestResult:
             locale="en-US",
         )
         page = await context.new_page()
-        status_code: Optional[int] = None
+        status_code: int | None = None
         try:
             response = await page.goto(
                 url, wait_until="domcontentloaded", timeout=settings.scrape_timeout_ms

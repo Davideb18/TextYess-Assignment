@@ -5,17 +5,17 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterator, Optional
 
 from app.schemas.design_system import DesignSystem, LearnedPreference
 from app.schemas.email_document import ChatMessage, EmailDocument, SessionSummary, TurnTrace
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 class Database:
@@ -107,7 +107,7 @@ class Database:
             )
         return ds
 
-    def get_brand(self, brand_id: str) -> Optional[DesignSystem]:
+    def get_brand(self, brand_id: str) -> DesignSystem | None:
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT design_system_json FROM brands WHERE id = ?", (brand_id,)
@@ -130,7 +130,7 @@ class Database:
 
     def add_learned_preference(
         self, brand_id: str, pref: LearnedPreference
-    ) -> Optional[DesignSystem]:
+    ) -> DesignSystem | None:
         ds = self.get_brand(brand_id)
         if not ds:
             return None
@@ -143,7 +143,7 @@ class Database:
 
     def remove_learned_preference(
         self, brand_id: str, pref_id: str
-    ) -> Optional[DesignSystem]:
+    ) -> DesignSystem | None:
         ds = self.get_brand(brand_id)
         if not ds:
             return None
@@ -174,7 +174,7 @@ class Database:
             updated_at=now,
         )
 
-    def get_session(self, session_id: str) -> Optional[SessionSummary]:
+    def get_session(self, session_id: str) -> SessionSummary | None:
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT id, brand_id, title, current_version, created_at, updated_at FROM sessions WHERE id = ?",
@@ -216,9 +216,9 @@ class Database:
         self,
         session_id: str,
         *,
-        title: Optional[str] = None,
-        current_version: Optional[int] = None,
-        latest_interaction_id: Optional[str] = None,
+        title: str | None = None,
+        current_version: int | None = None,
+        latest_interaction_id: str | None = None,
     ) -> None:
         fields = ["updated_at = ?"]
         values: list[object] = [utc_now()]
@@ -260,8 +260,8 @@ class Database:
         return doc
 
     def get_email_version(
-        self, session_id: str, version: Optional[int] = None
-    ) -> Optional[EmailDocument]:
+        self, session_id: str, version: int | None = None
+    ) -> EmailDocument | None:
         with self._conn() as conn:
             if version is None:
                 row = conn.execute(
@@ -298,8 +298,8 @@ class Database:
         session_id: str,
         role: str,
         content: str,
-        email_version: Optional[int] = None,
-        trace: Optional[TurnTrace] = None,
+        email_version: int | None = None,
+        trace: TurnTrace | None = None,
     ) -> ChatMessage:
         msg = ChatMessage(
             id=f"msg_{uuid.uuid4().hex[:12]}",

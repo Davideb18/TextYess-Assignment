@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 BLOCK_ID_RE = re.compile(r'"block_id"\s*:\s*"([^"\\]+)"')
 BLOCK_LABEL_RE = re.compile(r'"label"\s*:\s*"([^"\\]+)"')
@@ -17,12 +17,12 @@ HTML_FRAG_START_RE = re.compile(r'"html_fragment"\s*:\s*"')
 @dataclass
 class ParsedStreamSignal:
     kind: Literal["block_started", "block_html_progress", "op_ready", "parse_error"]
-    op: Optional[dict[str, Any]] = None
-    block_id: Optional[str] = None
-    block_type: Optional[str] = None
-    label: Optional[str] = None
+    op: dict[str, Any] | None = None
+    block_id: str | None = None
+    block_type: str | None = None
+    label: str | None = None
     chars_received: int = 0
-    error: Optional[str] = None
+    error: str | None = None
 
 
 @dataclass
@@ -49,7 +49,7 @@ class IncrementalOpParser:
         self._emitted_start_for_current = False
         self._last_progress_chars = 0
 
-    def _try_parse_json(self, raw: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    def _try_parse_json(self, raw: str) -> tuple[dict[str, Any] | None, str | None]:
         try:
             obj = json.loads(raw)
             if isinstance(obj, dict):

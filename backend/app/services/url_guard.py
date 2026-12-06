@@ -42,12 +42,15 @@ def validate_and_normalize_url(raw_url: str, *, resolve_dns: bool = True) -> str
     if not hostname or "." not in hostname or hostname in BLOCKED_HOSTS:
         raise UnsafeURLError(f"Invalid or local hostname '{hostname}'. Provide a public website URL.")
 
-    # Direct IP literal check
+    # Direct IP literal check (parse separately so UnsafeURLError is never caught by ValueError)
+    parsed_ip = None
     try:
-        if _is_forbidden_ip(hostname):
-            raise UnsafeURLError("Private, loopback, or link-local IP addresses are not allowed.")
+        parsed_ip = ipaddress.ip_address(hostname)
     except ValueError:
-        pass  # Not an IP literal; continue to DNS check.
+        parsed_ip = None
+
+    if parsed_ip is not None and _is_forbidden_ip(str(parsed_ip)):
+        raise UnsafeURLError("Private, loopback, or link-local IP addresses are not allowed.")
 
     if resolve_dns:
         try:
