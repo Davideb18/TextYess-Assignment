@@ -52,15 +52,23 @@ The app has two screens designed around one workflow: **verify the brand contrac
   - **Per-block reasoning without clutter**: The preview stays clean like a real inbox. Clicking any section in the email (or any section pill above the canvas) opens a focused **Reasoning Card** split into *Visual & Color Decisions*, *Copy, Tone & CTA Decisions*, and *Design System Tokens / Citations*.
   - **Controls**: `600px` Desktop / `375px` Mobile / `Raw HTML` view switcher, version history (`v1`, `v2`, ...), live Playwright **Verify Render** check (desktop/mobile overflow + broken images + optional visual audit), and 1-click Copy or standalone `.html` download.
 
-### Two contrasting brands tested
-We verified live Playwright harvesting on two contrasting public e-commerce brands with distinct visual identities and languages (and included `make showcase` to regenerate live Gemini emails and UI screenshots directly into `docs/assets/` once `GEMINI_API_KEY` is placed in `.env`):
+### Two contrasting brands tested live
+Both brands were extracted, generated, patched across two turns, and verified at `600px` desktop and `375px` mobile in headless Chromium using `make showcase`:
 
-| Brand | Identity & Language | Live Harvester Telemetry (Playwright Chromium) |
+| Brand | Identity & Language | Live Setup & Studio Outcome |
 | :--- | :--- | :--- |
-| **Velasca** (`https://it.velasca.com`) | Warm Italian artisanal footwear, editorial serif feel, `it-IT` (`tu` register) | `0 warnings`, loaded fonts `Jomolhari` + `Jost`, `#FFFFFF` / `#313332` base, 8 verified Shopify CDN hero/product assets, 6 nav links. Paired with `fixtures/sample_brand_guideline_conflict.pdf` to exercise PDF-vs-Website conflict resolution (`#1E3A5F` Heritage Navy & `0px` buttons). |
-| **Nothing** (`https://nothing.tech`) | Stark monochrome industrial consumer tech, English, technical minimalism | `0 warnings`, loaded custom fonts `Ndot-Regular`, `Ndot-Bold`, `NType82-Regular`, `Geist Variable`, `#F4F4F4` / `#000000` / `#3C3C3C` palette, 10 verified Sanity/Mux logo & hero assets, 6 nav links. |
+| **Velasca** (`https://it.velasca.com` + `fixtures/sample_brand_guideline_conflict.pdf`) | Warm Italian artisanal footwear, serif headings (`Jomolhari` / `Georgia`), `it-IT` (`tu` register) | Detected **5 PDF-vs-Website conflicts** (PDF Heritage Navy `#1E3A5F`, warm canvas `#FAF7F2`, and `0px` buttons overrode live web defaults). Turn 1 built 6 Italian blocks; Turn 2 surgically patched only 3 ops (`8.6s`) and automatically saved `"Never use emojis in subject lines."` to Learned Preferences. Render QA: `0px` desktop overflow, `0px` mobile overflow, `0` broken images. |
+| **Nothing** (`https://nothing.tech`) | Stark monochrome industrial tech, dot-matrix logo (`Ndot` / `NType82-Regular`), English direct tone | Extracted monochrome `#F4F4F4` / `#000000` / `#FFC700` palette (`19.09:1` body contrast, `20.5:1` CTA contrast) and 10 verified CDN assets. Turn 1 built a 6-block audio launch email; Turn 2 updated discount to 30% for final 12 hours and tightened the CTA to two words. Render QA: `0px` desktop overflow, `0px` mobile overflow, `0` broken images. |
 
-> **Honest status note on live Gemini screenshots**: Live Playwright harvesting, full-stack Chromium rendering, and all 23 automated backend/API/render tests ran and passed locally without mocks. Live Gemini API synthesis and Studio UI screenshots are generated deterministically via `make showcase` as soon as a funded `GEMINI_API_KEY` is added to `.env`; no synthetic screenshots or fabricated API latency/cost numbers are included here.
+#### Brand 1 — Velasca (Italian Editorial + PDF-vs-Website Conflict Resolution)
+![Velasca Setup — Design System and Source Conflicts](docs/assets/velasca_setup.png)
+
+![Velasca Studio — Surgical Patch, Learned Preference, and Per-Block Reasoning](docs/assets/velasca_studio.png)
+
+#### Brand 2 — Nothing (Monochrome Consumer Tech + Verified Product Assets)
+![Nothing Setup — Editable Palette, Live Specimen, and Verified Assets](docs/assets/nothing_setup.png)
+
+![Nothing Studio — Live Email Preview and Block Reasoning Inspector](docs/assets/nothing_studio.png)
 
 ### Key product decisions — and what was cut
 - **Included (high user value, small surface)**:
@@ -159,13 +167,17 @@ Why **`gemini-4-hydrogen`** is the default for both Setup and Studio:
 - In Setup, deterministic DOM telemetry already extracts exact HEX codes and fonts; `gemini-4-hydrogen` provides native multimodal vision/PDF synthesis at ~3x lower cost and ~2x faster latency than `gemini-4-carbon`.
 - In Studio, interactive time-to-first-block (`< 1.5s`) matters more than deep multi-minute reasoning, and users can still switch a single turn to `gemini-4-carbon` for unusually complex multi-constraint layouts.
 
-| Operation | Model | Typical Token Profile (Estimated; exact values logged live per turn in UI & `make showcase`) | Estimated Cost (USD) |
+| Operation | Model | Live Measured Run (`docs/assets/benchmark_metrics.json`) | Measured Cost (USD) |
 | :--- | :--- | :--- | :--- |
-| **1 Design System (Setup)** | `gemini-4-hydrogen` | ~12,000 input (DOM JSON + screenshot + PDF) + ~2,500 output/thinking | **~\$0.037** |
-| **1 Full Email (`create`)** | `gemini-4-hydrogen` | ~4,500 input + ~3,200 output/thinking | **~\$0.031** |
-| **1 Follow-up Edit (`patch`)** | `gemini-4-hydrogen` | ~5,500 input (~3,500 cached @ \$0.075/1M) + ~1,100 output/thinking (changed blocks only) | **~\$0.012** |
-| **Learning Loop preference** | Inline in Studio turn | ~25 marginal output tokens (0 extra API calls) | **~\$0.0002** |
+| **1 Design System (Velasca + PDF)** | `gemini-4-hydrogen` | `8,346` in / `2,374` out / `1,115` thought (`11,835` total) | **\$0.0387** |
+| **1 Design System (Nothing, web only)** | `gemini-4-hydrogen` | `7,486` in / `1,404` out / `1,511` thought (`10,401` total) | **\$0.0331** |
+| **1 Full Email (`create`, Velasca)** | `gemini-4-hydrogen` | `3,629` in / `4,684` out / `2,139` thought (`10,452` total) | **\$0.0566** |
+| **1 Full Email (`create`, Nothing)** | `gemini-4-hydrogen` | `3,599` in / `6,284` out / `1,972` thought (`11,855` total, `32.2s`) | **\$0.0673** |
+| **1 Follow-up Edit (`patch`, Velasca)** | `gemini-4-hydrogen` | `7,356` in / `1,668` out / `344` thought (`8.6s`, 3 ops + learning loop) | **\$0.0261** |
+| **1 Follow-up Edit (`patch`, Nothing)** | `gemini-4-hydrogen` | `8,308` in / `3,974` out / `365` thought (`34.5s`, 5 ops) | **\$0.0450** |
 | **Deterministic Render QA** | Local Playwright | 0 LLM tokens (`600px` + `375px` overflow & broken image check) | **\$0.0000** |
+
+*Honest note on caching & live tuning*: During live testing we caught and fixed two real issues (recorded in branch `fix/live-validation-tuning`): (1) Gemini 4 counts thinking tokens inside `max_output_tokens`, so raising Setup/Studio budgets to `12,288–16,384` eliminated JSON truncation on multi-conflict PDF synthesis; (2) Playwright caught an `87px` mobile overflow at `375px` on Nothing's first render, which was resolved in `email_compiler.py` (`0px` overflow on both brands). We also observed `cached_tokens = 0` on single-brand ~3.6k-token prefixes (below Gemini's implicit caching threshold), while surgical `patch` mode still cut Velasca Turn 2 output tokens by **64%** and latency by **8.5x** (`73.7s` -> `8.6s`).
 
 ### Failure handling
 | Failure mode | Behavior |
@@ -217,16 +229,16 @@ We use **`gemini-decision-1`** (Gemini Decisions API `v1beta`) rather than an op
 3. **Synthetic perturbation / sensitivity suite (catching blind judges)**: Take 10 passing golden emails and inject known single-variable defects (swap CTA color to off-brand neon green, insert `!!!` into a luxury brand subject, break one `<img>`, switch `tu` to `Lei` mid-email, corrupt an untouched footer during a patch). The combined deterministic + judge suite must catch **>= 95%** of injected regressions with **< 5%** false-positive rate on unmodified golden emails.
 
 ### Cost of one full evaluation run
-Across the **12 cases** (~18 total Studio generation/patch turns + 8 Setup extractions = ~24 evaluated email artifacts):
+Using the live measured per-call averages above across the **12 cases** (~18 total Studio generation/patch turns + 8 Setup extractions = ~24 evaluated email artifacts):
 - **System under test (Setup + Studio runs on `gemini-4-hydrogen`)**:
-  - 8 Design Systems × \$0.037 = **\$0.296**
-  - 12 initial emails (`create`) × \$0.031 = **\$0.372**
-  - 6 follow-up edits (`patch`, with prefix caching) × \$0.012 = **\$0.072**
-  - *Generation subtotal*: **\$0.740**
+  - 8 Design Systems × \$0.036 = **\$0.288**
+  - 12 initial emails (`create`) × \$0.062 = **\$0.744**
+  - 6 follow-up edits (`patch`) × \$0.035 = **\$0.210**
+  - *Generation subtotal*: **\$1.242**
 - **Deterministic checks (Playwright `600px`/`375px` + CSS/WCAG/AST checks)**: **\$0.000**
 - **Model judge (`gemini-decision-1`, \$0.10 / 1M input, \$0.00 output tokens)**:
   - 24 email artifacts × ~8,000 input tokens each (rendered PNG + compiled HTML + Design System + rubric questions) = ~192,000 input tokens × \$0.10 / 1M = **\$0.019**
-- **Total per full 12-case benchmark run**: **~\$0.76 USD** (cheap enough to run on every prompt or model upgrade PR).
+- **Total per full 12-case benchmark run**: **~\$1.26 USD** (cheap enough to run on every prompt or model upgrade PR).
 
 ---
 
