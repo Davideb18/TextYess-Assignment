@@ -1,0 +1,14 @@
+@import "tailwindcss";
+
+@keyframes blockPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(79, 70, 229, 0.15);
+  }
+}
+
+.animate-block-pulse {
+  animation: blockPulse 1.4s ease-in-out infinite;
+}

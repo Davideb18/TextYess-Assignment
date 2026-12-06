@@ -1,0 +1,39 @@
+# Environment & secrets (NEVER commit API keys)
+.env
+.env.local
+.env.*.local
+
+# Local runtime state & databases
+*.db
+*.db-shm
+*.db-wal
+backend/data/
+data/
+uploads/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+node_modules/
+npm-debug.log*
+.vite/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
