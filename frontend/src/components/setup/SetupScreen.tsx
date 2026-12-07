@@ -48,6 +48,9 @@ export function SetupScreen({
   const [extracting, setExtracting] = useState(false);
   const [stages, setStages] = useState<StageItem[]>([]);
   const [progressPct, setProgressPct] = useState(0);
+  const [stageCeiling, setStageCeiling] = useState(20);
+  const stageCeilingRef = useRef(20);
+  stageCeilingRef.current = stageCeiling;
   const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [showNewForm, setShowNewForm] = useState<boolean>(brands.length === 0);
@@ -56,13 +59,17 @@ export function SetupScreen({
 
   useEffect(() => {
     if (!extracting) return;
-    const started = Date.now();
     setElapsedSec(0);
     const id = window.setInterval(() => {
-      setElapsedSec((Date.now() - started) / 1000);
-      // Smoothly inch progress forward while Gemini is synthesizing so bar never looks frozen
-      setProgressPct((prev) => (prev < 92 ? Math.min(92, prev + 0.6) : prev));
-    }, 300);
+      setElapsedSec((prev) => prev + 1);
+      // Asymptotic ease strictly inside the active stage's range (never freezes at 92%)
+      setProgressPct((prev) => {
+        const ceiling = stageCeilingRef.current;
+        if (prev >= ceiling) return prev;
+        const remaining = ceiling - prev;
+        return prev + Math.max(0.4, remaining * 0.14);
+      });
+    }, 1000);
     return () => window.clearInterval(id);
   }, [extracting]);
 
@@ -86,7 +93,8 @@ export function SetupScreen({
 
     setError(null);
     setStages([]);
-    setProgressPct(8);
+    setProgressPct(6);
+    setStageCeiling(20);
     setExtracting(true);
     const controller = new AbortController();
     abortRef.current = controller;
@@ -100,10 +108,13 @@ export function SetupScreen({
             const step = String(data.step || "");
             const label = String(data.label || "");
             const progress = Number(data.progress || 0);
+            const ceiling = Number(data.ceiling || Math.min(95, progress + 18));
             if (progress > 0) setProgressPct((p) => Math.max(p, progress));
+            if (ceiling > 0) setStageCeiling(ceiling);
             setStages((prev) => [...prev, { step, label, progress }]);
           } else if (eventName === "design_system.ready") {
             setProgressPct(100);
+            setStageCeiling(100);
             const brand = data.brand as unknown as DesignSystem;
             const defaultSession = data.default_session as unknown as SessionSummary;
             onBrandExtracted(brand, defaultSession);
@@ -317,12 +328,12 @@ export function SetupScreen({
                         {extracting ? "Analyzing brand identity..." : "Analysis complete"}
                       </span>
                       <span className="shrink-0 font-mono font-semibold text-indigo-700">
-                        {Math.round(progressPct)}% · {elapsedSec.toFixed(1)}s
+                        {Math.round(progressPct)}% · {elapsedSec}s
                       </span>
                     </div>
                     <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-100">
                       <div
-                        className="h-full rounded-full bg-indigo-600 transition-all duration-300"
+                        className="h-full rounded-full bg-indigo-600 transition-all duration-700 ease-out"
                         style={{ width: `${Math.min(100, Math.max(4, progressPct))}%` }}
                       />
                     </div>

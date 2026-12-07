@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Loader2,
   Plus,
+  RotateCcw,
   Send,
   Sparkles,
   Square,
@@ -123,6 +125,8 @@ export function StudioScreen({
   const [streamElapsedSec, setStreamElapsedSec] = useState(0);
   const [liveThought, setLiveThought] = useState("");
   const [liveStatus, setLiveStatus] = useState("");
+  const [liveCompletedSteps, setLiveCompletedSteps] = useState<string[]>([]);
+  const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
   const [activeBlock, setActiveBlock] = useState<{ blockId: string; label: string } | null>(null);
   const [recentlyUpdatedBlockIds, setRecentlyUpdatedBlockIds] = useState<string[]>([]);
   const [envelopePulsing, setEnvelopePulsing] = useState(false);
@@ -197,11 +201,10 @@ export function StudioScreen({
 
   useEffect(() => {
     if (!isStreaming) return;
-    const started = Date.now();
     setStreamElapsedSec(0);
     const id = window.setInterval(() => {
-      setStreamElapsedSec((Date.now() - started) / 1000);
-    }, 250);
+      setStreamElapsedSec((prev) => prev + 1);
+    }, 1000);
     return () => window.clearInterval(id);
   }, [isStreaming]);
 
@@ -238,12 +241,14 @@ export function StudioScreen({
     setPrompt("");
     setChatTargets([]);
     setError(null);
+    setLastFailedPrompt(null);
+    setLiveCompletedSteps([]);
     setIsStreaming(true);
     setLiveThought("");
     setLiveStatus(
       activeTargets.length > 0
         ? `Updating ${activeTargets.map((t) => t.label).join(", ")}...`
-        : "Thinking..."
+        : "Connecting to AI..."
     );
     setActiveBlock(null);
     setRecentlyUpdatedBlockIds([]);
@@ -289,6 +294,10 @@ export function StudioScreen({
             if (typeof data.compiled_html === "string" && data.compiled_html) {
               setCompiledHtml(data.compiled_html);
             }
+            setLiveCompletedSteps((prev) =>
+              prev.includes("Subject & Preheader") ? prev : [...prev, "Subject & Preheader"]
+            );
+            setLiveStatus("Subject ready — building email sections...");
             setEnvelopePulsing(true);
             setTimeout(() => setEnvelopePulsing(false), 1600);
           } else if (eventName === "block.started") {
@@ -306,6 +315,9 @@ export function StudioScreen({
             setActiveBlock(null);
             updatedIdsThisTurn.push(committedBlock.block_id);
             setRecentlyUpdatedBlockIds([...updatedIdsThisTurn]);
+            setLiveCompletedSteps((prev) =>
+              prev.includes(committedBlock.label) ? prev : [...prev, committedBlock.label]
+            );
           } else if (eventName === "block.removed") {
             const nextBlocks = data.blocks as unknown as EmailBlock[];
             setBlocks(nextBlocks);
@@ -340,6 +352,7 @@ export function StudioScreen({
             listBrandSessions(brand.brand_id).then(setSessions).catch(() => {});
           } else if (eventName === "error") {
             setError(String(data.message || "Streaming error occurred."));
+            setLastFailedPrompt(content);
           }
         },
         controller.signal,
@@ -348,11 +361,13 @@ export function StudioScreen({
     } catch (err) {
       if ((err as Error).name !== "AbortError") {
         setError((err as Error).message || "Connection lost while streaming.");
+        setLastFailedPrompt(content);
       }
     } finally {
       setIsStreaming(false);
       setActiveBlock(null);
       setLiveStatus("");
+      setLiveCompletedSteps([]);
       abortRef.current = null;
       setTimeout(() => setRecentlyUpdatedBlockIds([]), 2400);
     }
@@ -532,25 +547,38 @@ export function StudioScreen({
 
           {/* Live Streaming Status Card */}
           {isStreaming && (
-            <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-xs text-indigo-950">
+            <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-xs text-indigo-950">
               <div className="flex items-center justify-between gap-2 font-medium">
                 <span className="flex items-center gap-2">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600" />
                   <span>{liveStatus || "Streaming..."}</span>
                 </span>
-                <span className="shrink-0 font-mono text-[11px] text-indigo-600">
-                  {streamElapsedSec.toFixed(1)}s
+                <span className="shrink-0 font-mono text-[11px] font-semibold text-indigo-600">
+                  {streamElapsedSec}s
                 </span>
               </div>
+              {liveCompletedSteps.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {liveCompletedSteps.map((stepName, i) => (
+                    <span
+                      key={i}
+                      className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800"
+                    >
+                      <CheckCircle2 className="h-3 w-3" />
+                      {stepName}
+                    </span>
+                  ))}
+                </div>
+              )}
               {liveThought && (
-                <p className="mt-2 whitespace-pre-wrap border-l-2 border-indigo-300 pl-2.5 text-[11px] leading-relaxed text-slate-600">
+                <p className="whitespace-pre-wrap border-l-2 border-indigo-300 pl-2.5 text-[11px] leading-relaxed text-slate-600">
                   {liveThought}
                 </p>
               )}
               {liveConflictNotes.map((note, i) => (
                 <div
                   key={i}
-                  className="mt-2 rounded border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900"
+                  className="rounded border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900"
                 >
                   {note}
                 </div>
@@ -559,8 +587,18 @@ export function StudioScreen({
           )}
 
           {error && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
-              {error}
+            <div className="flex items-start justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+              <span>{error}</span>
+              {lastFailedPrompt && (
+                <button
+                  type="button"
+                  onClick={() => handleSend(lastFailedPrompt)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Retry
+                </button>
+              )}
             </div>
           )}
           <div ref={chatEndRef} />
@@ -632,9 +670,10 @@ export function StudioScreen({
                 onChange={(e) => setSelectedModel(e.target.value)}
                 disabled={isStreaming}
                 className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-600 focus:outline-none"
-                title="Auto Cascade uses Flash-Lite (high/low thinking) for speed and automatically escalates to Gemini 4 Hydrogen if repair is needed"
+                title="Auto Cascade uses Flash-Lite first and fails over rapidly to Gemini 3.8 Flash / Gemini 4 Hydrogen on 503 spikes"
               >
-                <option value="auto">Auto Cascade · Flash-Lite (fast)</option>
+                <option value="auto">Auto Cascade · Flash-Lite (fastest)</option>
+                <option value="gemini-3.8-flash">Gemini 3.8 Flash (balanced)</option>
                 <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (deep / slower)</option>
                 <option value="gemini-4-carbon">Gemini 4 Carbon (flagship / slowest)</option>
               </select>

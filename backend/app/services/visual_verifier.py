@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -15,6 +16,7 @@ from app.schemas.email_document import EmailDocument, QAIssue, QAReport
 from app.services.brand_analyzer import build_gemini_json_schema
 from app.services.cost_tracker import TokenUsage, usage_from_sdk
 from app.services.email_compiler import compile_email_document
+from app.services.gemini_client import create_fast_genai_client
 
 
 class VisualAuditFeedback(BaseModel):
@@ -129,7 +131,7 @@ async def verify_email_render(
 
     if include_visual_audit and screenshot_b64:
         key = settings.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
-        ai = client or (genai.Client(api_key=key) if key else None)
+        ai = client or (create_fast_genai_client(api_key=key, timeout_ms=18_000) if key else None)
         if ai:
             audit_model = settings.gemini_qa_model
             compact_ds = {
@@ -151,32 +153,36 @@ async def verify_email_render(
                 "forbidden_patterns": ds.voice.forbidden_patterns,
             }
             try:
-                interaction = await ai.aio.interactions.create(
-                    model=audit_model,
-                    system_instruction=(
-                        "You are a strict Email Design QA Reviewer. Inspect the rendered email screenshot "
-                        "against the brand Design System JSON. Check visual hierarchy, contrast, spacing, "
-                        "CTA visibility, and brand fidelity. If anything looks off-brand or cramped, provide "
-                        "a concise `suggested_fix_prompt` the user can send to the Studio agent."
-                    ),
-                    input=[
-                        {
+                interaction = await asyncio.wait_for(
+                    ai.aio.interactions.create(
+                        model=audit_model,
+                        system_instruction=(
+                            "You are a strict Email Design QA Reviewer. Inspect the rendered email screenshot "
+                            "against the brand Design System JSON. Check visual hierarchy, contrast, spacing, "
+                            "CTA visibility, and brand fidelity. If anything looks off-brand or cramped, provide "
+                            "a concise `suggested_fix_prompt` the user can send to the Studio agent."
+                        ),
+                        input=[
+                            {
+                                "type": "text",
+                                "text": f"Brand Design System:\n{json.dumps(compact_ds, separators=(',', ':'))}\nSubject: {doc.envelope.subject_line}",
+                            },
+                            {"type": "image", "data": screenshot_b64, "mime_type": "image/png"},
+                        ],
+                        automatic_continuation=False,
+                        response_format={
                             "type": "text",
-                            "text": f"Brand Design System:\n{json.dumps(compact_ds)}\nSubject: {doc.envelope.subject_line}",
+                            "mime_type": "application/json",
+                            "schema": build_gemini_json_schema(VisualAuditFeedback),
                         },
-                        {"type": "image", "data": screenshot_b64, "mime_type": "image/png"},
-                    ],
-                    response_format={
-                        "type": "text",
-                        "mime_type": "application/json",
-                        "schema": build_gemini_json_schema(VisualAuditFeedback),
-                    },
-                    generation_config={
-                        "temperature": 0.1,
-                        "max_output_tokens": 2048,
-                        "thinking_level": "medium" if "flash-lite" in audit_model else "low",
-                    },
-                    store=False,
+                        generation_config={
+                            "temperature": 0.1,
+                            "max_output_tokens": 1536,
+                            "thinking_level": "low",
+                        },
+                        store=False,
+                    ),
+                    timeout=16.0,
                 )
                 visual_audit = VisualAuditFeedback.model_validate_json(interaction.output_text or "{}")
                 audit_usage = usage_from_sdk(getattr(interaction, "usage", None), audit_model)

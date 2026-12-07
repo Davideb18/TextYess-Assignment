@@ -22,7 +22,7 @@ Open `http://127.0.0.1:8000`. The script syncs Python dependencies with `uv`, in
 
 ### Useful commands
 ```bash
-make test       # Backend pytest suite (23 tests including Chromium 600px/375px render QA) + frontend tsc & Vite build
+make test       # Backend pytest suite (28 tests including failover, mid-stream resume & Chromium 600px/375px render QA) + frontend tsc & Vite build
 make lint       # Ruff static checks across backend/app and backend/tests
 make dev        # Hot-reload FastAPI (8000) + Vite dev server (5173)
 make showcase   # Run live end-to-end showcase on Velasca (+ conflict PDF) and Nothing and capture screenshots in docs/assets/
@@ -49,8 +49,8 @@ The app has two screens designed around one workflow: **verify the brand contrac
 - **Right pane (Live Preview + Reasoning)**:
   - **Inbox envelope bar**: `Subject` and `Preview text` update first (~1.5s into generation) with a **"Why this subject?"** button.
   - **Progressive streaming & surgical edits**: New emails appear section by section (`Header` -> `Hero` -> `Offer` -> `Product/Features` -> `Footer`). Follow-up edits (e.g., *"Make it 30% and add urgency"*) keep the current email visible, highlight only the affected block(s) with an active `Updating...` outline, and morph them in place without resetting the page.
-  - **Per-block reasoning & section-targeted editing without clutter**: The preview stays clean like a real inbox. Clicking **"Why this subject?"** opens the subject rationale directly below the Subject bar; clicking any section in the email (or any section pill above the canvas) opens a focused **Reasoning Card** split into *Visual & Color Decisions*, *Copy, Tone & CTA Decisions*, and *Design System Tokens / Citations* — plus an **"Edit this section in chat"** button that pins that exact `block_id` into the chat composer to guarantee single-block edits (`~2.1s`).
-  - **Controls**: `600px` Desktop / `375px` Mobile / `Raw HTML` view switcher, version history (`v1`, `v2`, ...), live Playwright **Verify Render** check (desktop/mobile overflow + broken images + fast `flash-lite` visual brand fit score), model selector (`Auto Cascade`, `Gemini 4 Hydrogen`, `Gemini 4 Carbon`), and 1-click Copy or standalone `.html` download.
+  - **Per-block reasoning & multi-section targeted editing without clutter**: The preview stays clean like a real inbox. Clicking **"Why this subject?"** opens the subject rationale directly below the Subject bar; clicking any section in the email (in **Inspect Sections** mode, with a **Test Links** mode to open CTA URLs in a new tab) opens a focused **Reasoning Card** split into *Visual & Color Decisions*, *Copy, Tone & CTA Decisions*, and *Design System Tokens / Citations* — plus **"Add section to chat edit"** (or `+` on any section pill) so users can attach one or multiple exact `block_id`s to a single edit turn (`~2.1s`).
+  - **Controls**: `600px` Desktop / `375px` Mobile / `Raw HTML` view switcher, **Inspect Sections** vs **Test Links** click mode, version history (`v1`, `v2`, ...), live Playwright **Verify Render** check (desktop/mobile overflow + broken images + Chromium capture preview + fast visual audit), model selector (`Auto Cascade`, `Gemini 3.8 Flash`, `Gemini 4 Hydrogen`, `Gemini 4 Carbon`), 1-click Retry on transient API errors, and Copy / standalone `.html` download.
 
 ### Two contrasting brands tested live
 Both brands were extracted, generated, patched across two turns, and verified at `600px` desktop and `375px` mobile in headless Chromium using `make showcase`:
@@ -166,12 +166,15 @@ Published Gemini Developer API rates used in `app/config.py` and `cost_tracker.p
 
 Why a **cascading multi-model router** instead of a single flagship model everywhere:
 - Live benchmarking showed that `gemini-4-hydrogen` does not support `thinking_level="minimal"` and took `32–74s` per full email creation (`$0.057–$0.067`), whereas `gemini-3.5-flash-lite` supports tunable `low` / `medium` / `high` thinking, delivers strong reasoning at `high` thinking in `16.8s` (`$0.0166` — **4.4x faster, 3.4x cheaper**), and completes single-section targeted edits (`target_block_id`) at `low` thinking in **`2.12s`** (`$0.0038`).
-- **Cascade policy**:
-  1. **Setup Design System**: `gemini-3.5-flash-lite` (`thinking_level="high"`) → automatic escalation to `gemini-4-hydrogen` if JSON schema validation or conflict synthesis fails.
-  2. **Studio `create`**: `gemini-3.5-flash-lite` (`thinking_level="high"`) → automatic self-repair escalation to `gemini-4-hydrogen` if a turn emits malformed frames.
-  3. **Studio `patch` / targeted block edit**: `gemini-3.5-flash-lite` (`thinking_level="low"` when locked to a selected `target_block_id`, `"medium"` for multi-block follow-ups).
-  4. **Studio `Verify Render` visual QA**: `gemini-3.5-flash-lite` (`thinking_level="medium"`, `~7s` including Chromium desktop + mobile render; degrades non-fatally to deterministic Playwright checks if the LLM call fails).
-  5. **Manual override**: Users can explicitly pick `Gemini 4 Hydrogen` or `Gemini 4 Carbon` in Studio for unusually complex multi-constraint campaigns.
+- **Cascade & fast-failover policy** (`app/services/gemini_client.py`):
+  - **Zero hidden SDK retries**: `genai.Client` is initialized with `http_options={"retry_options": {"attempts": 1}, "timeout": 45000}` and `automatic_continuation=False`. Default SDK retries (`attempts=5` with long backoff) can silently stall a streaming UI for 200–300s during Free Tier `503 high demand` spikes. Owning retries in our harness with explicit watchdogs (`18s` first-event, `22s` idle-chunk) turns `503` failures into `<1s` detection with live SSE status updates.
+  - **Mid-stream block resumption**: If a `503` drops a `create` stream after 2–3 blocks have already rendered in the UI, the failover attempt passes the already-committed `block_id` list and asks the fallback model to emit only the remaining blocks (plus a deterministic on-brand footer safety net if all fallbacks are overloaded).
+  - **Playwright & prompt latency cuts**: Blocking third-party ad/analytics trackers and video streams during Playwright harvest cut scrape time to `~4.0–4.6s` (`unipd.it`, 10 assets); stripping ad-click params (`utm_*`, `gclid`, `hsa_*`) and compacting `DesignSystem` JSON shrank Studio `system_instruction` by ~42% (`11.5KB` -> `6.7KB`).
+  - **Step routing**:
+    1. **Setup Design System**: `gemini-3.5-flash-lite` (`medium`) -> `gemini-3.8-flash` -> `gemini-4-hydrogen` (`~15–30s`, `~$0.010`).
+    2. **Studio `create` & `patch`**: `gemini-3.5-flash-lite` (`low`) -> `gemini-3.8-flash` -> `gemini-3.5-flash-lite` retry -> `gemini-4-hydrogen` (`first_visual ~3.5s`, targeted single-block patch `~2.1s`, `$0.0038`).
+    3. **Studio `Verify Render` visual QA**: Playwright `600px`/`375px` + `gemini-3.5-flash-lite` (`low`, `16s` watchdog; non-fatal fallback to deterministic checks in `~6s` if LLM is busy).
+    4. **Manual override**: Users can explicitly pick `Gemini 3.8 Flash`, `Gemini 4 Hydrogen`, or `Gemini 4 Carbon` per turn in Studio.
 
 | Operation | Model & Thinking | Live Measured Run | Measured Cost (USD) |
 | :--- | :--- | :--- | :--- |

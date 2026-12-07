@@ -225,6 +225,20 @@ COOKIE_DISMISS_SELECTORS = [
     "button:has-text('Accetta')",
 ]
 
+BLOCKED_TRACKER_DOMAINS = (
+    "googletagmanager.com",
+    "google-analytics.com",
+    "doubleclick.net",
+    "connect.facebook.net",
+    "analytics.tiktok.com",
+    "static.hotjar.com",
+    "clarity.ms",
+    "widget.intercom.io",
+    "js.hs-scripts.com",
+    "criteo.com",
+    "sc-static.net",
+)
+
 
 @dataclass
 class WebsiteHarvestResult:
@@ -276,10 +290,10 @@ def _normalize_buttons(raw_buttons: list[dict[str, Any]]) -> list[dict[str, Any]
 
 def _compress_screenshot(png_bytes: bytes) -> str:
     img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
-    if img.width > 1280:
-        img.thumbnail((1280, 1600), Image.Resampling.LANCZOS)
+    if img.width > 1024:
+        img.thumbnail((1024, 1280), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=82, optimize=True)
+    img.save(buf, format="JPEG", quality=74, optimize=True)
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -309,6 +323,19 @@ async def _harvest_with_playwright(url: str) -> WebsiteHarvestResult:
             locale="en-US",
         )
         page = await context.new_page()
+
+        # Skip heavy video streams and third-party ad/analytics scripts that stall networkidle
+        async def _filter_noise(route: Any) -> None:
+            req = route.request
+            if req.resource_type == "media" or any(
+                d in req.url for d in BLOCKED_TRACKER_DOMAINS
+            ):
+                await route.abort()
+            else:
+                await route.continue_()
+
+        await page.route("**/*", _filter_noise)
+
         status_code: int | None = None
         try:
             response = await page.goto(
@@ -316,10 +343,10 @@ async def _harvest_with_playwright(url: str) -> WebsiteHarvestResult:
             )
             status_code = response.status if response else None
             try:
-                await page.wait_for_load_state("networkidle", timeout=5000)
+                await page.wait_for_load_state("networkidle", timeout=2200)
             except PlaywrightTimeoutError:
                 pass
-            await page.wait_for_timeout(800)
+            await page.wait_for_timeout(350)
 
             # Best-effort dismissal of cookie modals so screenshots reflect the actual site
             for sel in COOKIE_DISMISS_SELECTORS:

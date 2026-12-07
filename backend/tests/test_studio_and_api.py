@@ -352,3 +352,156 @@ async def test_interrupted_zero_token_stream_triggers_escalation_and_error(tmp_p
     assert "agent.status" in names  # Escalation attempted
     assert "error" in names  # Surfaced real error instead of 'No email changes were needed'
     assert "turn.completed" not in names
+
+
+@pytest.mark.asyncio
+async def test_failover_recovers_after_503_on_first_attempt(tmp_path) -> None:
+    db = Database(str(tmp_path / "failover.db"))
+    brand = _seed_brand(db)
+    sess = db.create_session(brand.brand_id)
+
+    calls: list[str] = []
+
+    class _FlakyThenHealthyClient:
+        def __init__(self) -> None:
+            self.aio = SimpleNamespace(interactions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **kwargs):
+            calls.append(kwargs.get("model", ""))
+            if len(calls) == 1:
+                raise RuntimeError("503 UNAVAILABLE: experiencing high demand")
+
+            payload = "\n".join(
+                [
+                    json.dumps({"op": "set_envelope", "subject_line": "Recovered Subject", "preheader_text": "Fast failover"}),
+                    json.dumps(
+                        {
+                            "op": "upsert_block",
+                            "block_id": "header-recovered",
+                            "block_type": "header",
+                            "label": "Header",
+                            "html_fragment": "<table><tr><td>Header</td></tr></table>",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "op": "upsert_block",
+                            "block_id": "hero-recovered",
+                            "block_type": "hero",
+                            "label": "Hero",
+                            "html_fragment": "<table><tr><td>Recovered email</td></tr></table>",
+                        }
+                    ),
+                    json.dumps({"op": "assistant_message", "text": "Done after fast retry."}),
+                ]
+            )
+
+            async def _gen():
+                yield {"event_type": "step.delta", "delta": {"type": "text", "text": payload}}
+                yield {
+                    "event_type": "interaction.completed",
+                    "interaction": {
+                        "id": "int_ok",
+                        "status": "completed",
+                        "usage": {"total_input_tokens": 1200, "total_output_tokens": 300, "total_tokens": 1500},
+                    },
+                }
+
+            return _gen()
+
+    events = [
+        ev
+        async for ev in stream_studio_turn(
+            db=db,
+            session_id=sess.session_id,
+            user_message="Generate a quick campaign",
+            client=_FlakyThenHealthyClient(),  # type: ignore[arg-type]
+        )
+    ]
+    names = [e[0] for e in events]
+    assert len(calls) == 2
+    assert "agent.status" in names
+    assert "block.committed" in names
+    assert names[-1] == "turn.completed"
+
+
+@pytest.mark.asyncio
+async def test_mid_stream_drop_resumes_remaining_blocks_without_duplicates(tmp_path) -> None:
+    db = Database(str(tmp_path / "resume.db"))
+    brand = _seed_brand(db)
+    sess = db.create_session(brand.brand_id)
+
+    prompts_seen: list[str] = []
+
+    class _MidStreamDropClient:
+        def __init__(self) -> None:
+            self.aio = SimpleNamespace(interactions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **kwargs):
+            prompts_seen.append(kwargs.get("input", ""))
+            if len(prompts_seen) == 1:
+                part1 = "\n".join(
+                    [
+                        json.dumps({"op": "set_envelope", "subject_line": "Mid Resume", "preheader_text": "Part 1"}),
+                        json.dumps(
+                            {
+                                "op": "upsert_block",
+                                "block_id": "header-1",
+                                "block_type": "header",
+                                "label": "Header",
+                                "html_fragment": "<table><tr><td>Header</td></tr></table>",
+                            }
+                        ),
+                    ]
+                )
+
+                async def _gen1():
+                    yield {"event_type": "step.delta", "delta": {"type": "text", "text": part1}}
+                    yield {"event_type": "error", "error": {"code": "service_unavailable", "message": "503 high demand"}}
+
+                return _gen1()
+
+            part2 = "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "op": "upsert_block",
+                            "block_id": "hero-2",
+                            "block_type": "hero",
+                            "label": "Hero",
+                            "html_fragment": "<table><tr><td>Hero resumed</td></tr></table>",
+                        }
+                    ),
+                    json.dumps({"op": "assistant_message", "text": "Completed after mid-stream resume."}),
+                ]
+            )
+
+            async def _gen2():
+                yield {"event_type": "step.delta", "delta": {"type": "text", "text": part2}}
+                yield {
+                    "event_type": "interaction.completed",
+                    "interaction": {
+                        "id": "int_resumed",
+                        "status": "completed",
+                        "usage": {"total_input_tokens": 1100, "total_output_tokens": 250, "total_tokens": 1350},
+                    },
+                }
+
+            return _gen2()
+
+    events = [
+        ev
+        async for ev in stream_studio_turn(
+            db=db,
+            session_id=sess.session_id,
+            user_message="Create an email",
+            client=_MidStreamDropClient(),  # type: ignore[arg-type]
+        )
+    ]
+    assert len(prompts_seen) == 2
+    assert "MID-STREAM RESUME" in prompts_seen[1]
+    assert "header-1" in prompts_seen[1]
+    assert events[-1][0] == "turn.completed"
+    saved = db.get_email_version(sess.session_id, 1)
+    assert saved is not None
+    assert [b.block_id for b in saved.blocks] == ["header-1", "hero-2", "footer-brand"]

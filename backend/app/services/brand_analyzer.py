@@ -24,6 +24,7 @@ from app.schemas.design_system import (
 from app.services.color_math import contrast_ratio, pick_readable_text_color
 from app.services.cost_tracker import TokenUsage, usage_from_sdk
 from app.services.documents import ParsedDocument
+from app.services.gemini_client import build_model_cascade, create_fast_genai_client
 from app.services.harvester import WebsiteHarvestResult
 
 BRAND_SYSTEM_INSTRUCTION = """You are a principal Brand Systems & Email Design Architect.
@@ -144,12 +145,7 @@ def _strip_json_fences(raw_text: str) -> str:
 
 
 def _get_genai_client(api_key: str | None = None) -> genai.Client:
-    key = api_key or settings.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
-    if not key:
-        raise RuntimeError(
-            "GEMINI_API_KEY is missing. Set it in .env or export GEMINI_API_KEY before running."
-        )
-    return genai.Client(api_key=key)
+    return create_fast_genai_client(api_key=api_key, timeout_ms=45_000)
 
 
 async def synthesize_design_system(
@@ -158,6 +154,7 @@ async def synthesize_design_system(
     *,
     client: genai.Client | None = None,
     model: str | None = None,
+    on_status: Any = None,
 ) -> tuple[DesignSystem, TokenUsage]:
     """Run multimodal Gemini synthesis and deterministic post-processing into DesignSystem."""
     active_model = model or settings.gemini_brand_model
@@ -195,7 +192,7 @@ async def synthesize_design_system(
             "text": (
                 "Synthesize the brand's structured Email Design System from the telemetry and attached media below. "
                 "Output strictly valid JSON matching the required schema.\n\n"
-                + json.dumps(evidence_payload, ensure_ascii=False)
+                + json.dumps(evidence_payload, ensure_ascii=False, separators=(",", ":"))
             ),
         }
     ]
@@ -252,41 +249,49 @@ async def synthesize_design_system(
         draft: DesignSystemDraft | None = None
         used_model = active_model
 
-        # Cascade strategy: primary fast model with high thinking -> escalate to fallback model on validation/API failure
-        cascade_plan: list[tuple[str, str, int]] = [
-            (active_model, "high" if "flash-lite" in active_model else "low", 12288),
-            (active_model, "medium" if "flash-lite" in active_model else "low", 16384),
-            (settings.gemini_fallback_model, "low", 16384),
-        ]
+        # Fast fail-over cascade with strict per-attempt watchdog so Setup never hangs silently
+        cascade_models = build_model_cascade(active_model, is_auto=True)
 
-        for attempt, (attempt_model, attempt_thinking, max_tok) in enumerate(cascade_plan):
+        for attempt, (attempt_model, attempt_label) in enumerate(cascade_models):
+            attempt_thinking = "medium" if "flash-lite" in attempt_model else "low"
+            per_call_timeout = 32.0 if "flash-lite" in attempt_model else 42.0
             try:
+                if attempt > 0 and on_status is not None:
+                    await on_status(
+                        f"Retrying synthesis via {attempt_label} after brief API congestion..."
+                    )
                 used_model = attempt_model
-                interaction = await ai.aio.interactions.create(
-                    model=attempt_model,
-                    system_instruction=BRAND_SYSTEM_INSTRUCTION,
-                    input=input_blocks,
-                    response_format={
-                        "type": "text",
-                        "mime_type": "application/json",
-                        "schema": schema,
-                    },
-                    generation_config={
-                        "temperature": 0.2,
-                        "max_output_tokens": max_tok,
-                        "thinking_level": attempt_thinking,
-                    },
-                    store=False,
+                interaction = await asyncio.wait_for(
+                    ai.aio.interactions.create(
+                        model=attempt_model,
+                        system_instruction=BRAND_SYSTEM_INSTRUCTION,
+                        input=input_blocks,
+                        automatic_continuation=False,
+                        response_format={
+                            "type": "text",
+                            "mime_type": "application/json",
+                            "schema": schema,
+                        },
+                        generation_config={
+                            "temperature": 0.2,
+                            "max_output_tokens": 12288,
+                            "thinking_level": attempt_thinking,
+                        },
+                        store=False,
+                    ),
+                    timeout=per_call_timeout,
                 )
                 raw_json = _strip_json_fences(interaction.output_text or "")
                 draft = DesignSystemDraft.model_validate_json(raw_json)
                 break
             except Exception as exc:
                 last_error = exc
-                if attempt < len(cascade_plan) - 1:
-                    await asyncio.sleep(1.0 * (attempt + 1))
+                if attempt < len(cascade_models) - 1:
+                    await asyncio.sleep(1.2 if attempt == 0 else 0.8)
                 else:
-                    raise RuntimeError(f"Gemini brand synthesis failed after cascade retries: {exc}") from exc
+                    raise RuntimeError(
+                        f"Gemini brand synthesis failed across cascade ({attempt_model}): {exc}"
+                    ) from exc
 
         if interaction is None or draft is None:
             raise RuntimeError(f"Brand synthesis produced no response: {last_error}")

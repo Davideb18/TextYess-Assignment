@@ -76,7 +76,8 @@ async def extract_brand_stream(
                 "stage",
                 {
                     "step": "validate",
-                    "progress": 12,
+                    "progress": 10,
+                    "ceiling": 20,
                     "label": f"Validating URL ({display_host}) and uploaded files...",
                 },
             )
@@ -89,7 +90,8 @@ async def extract_brand_stream(
                     "stage",
                     {
                         "step": "documents",
-                        "progress": 26,
+                        "progress": 22,
+                        "ceiling": 32,
                         "label": f"Parsed {len(parsed_docs)} brand document(s) ({', '.join(d.filename for d in parsed_docs)}).",
                     },
                 )
@@ -98,7 +100,8 @@ async def extract_brand_stream(
                 "stage",
                 {
                     "step": "harvest",
-                    "progress": 42,
+                    "progress": 32,
+                    "ceiling": 56,
                     "label": f"Opening {display_host} in Chromium to extract CSS colors, fonts, assets & screenshot...",
                 },
             )
@@ -108,20 +111,47 @@ async def extract_brand_stream(
                 "stage",
                 {
                     "step": "synthesize",
-                    "progress": 74,
+                    "progress": 60,
+                    "ceiling": 91,
                     "label": (
                         f"Synthesizing structured Design System with {settings.gemini_brand_model} "
                         f"({len(harvest.assets)} verified web assets, method={harvest.scrape_method})..."
                     ),
                 },
             )
-            ds, usage = await synthesize_design_system(harvest, parsed_docs)
+
+            status_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+            async def _push_status(msg: str) -> None:
+                await status_queue.put(msg)
+
+            synth_task = asyncio.create_task(
+                synthesize_design_system(harvest, parsed_docs, on_status=_push_status)
+            )
+            while not synth_task.done():
+                try:
+                    live_msg = await asyncio.wait_for(status_queue.get(), timeout=0.5)
+                    if live_msg:
+                        yield format_sse(
+                            "stage",
+                            {
+                                "step": "synthesize_retry",
+                                "progress": 72,
+                                "ceiling": 91,
+                                "label": live_msg,
+                            },
+                        )
+                except TimeoutError:
+                    continue
+
+            ds, usage = await synth_task
 
             yield format_sse(
                 "stage",
                 {
                     "step": "finalize",
-                    "progress": 96,
+                    "progress": 95,
+                    "ceiling": 99,
                     "label": "Checking WCAG contrast, resolving source conflicts, and saving Design System...",
                 },
             )

@@ -25,16 +25,21 @@ from app.schemas.email_document import (
 )
 from app.services.cost_tracker import TokenUsage, usage_from_sdk
 from app.services.email_compiler import compile_email_document
+from app.services.gemini_client import (
+    build_model_cascade,
+    create_fast_genai_client,
+    is_transient_demand_error,
+)
 from app.services.stream_protocol import IncrementalOpParser
 
 
 def build_brand_system_instruction(ds: DesignSystem) -> str:
-    """Build deterministic, prefix-cache-friendly system instruction for a brand."""
+    """Build compact, prefix-cache-friendly system instruction for a brand."""
     compact_brand = {
         "brand_name": ds.brand_name,
         "website_url": ds.website_url,
-        "tagline": ds.tagline,
-        "brand_summary": ds.brand_summary,
+        "tagline": ds.tagline[:140],
+        "brand_summary": ds.brand_summary[:260],
         "palette": {
             "theme_mode": ds.palette.theme_mode,
             "background": ds.palette.background.hex,
@@ -51,100 +56,70 @@ def build_brand_system_instruction(ds: DesignSystem) -> str:
         "typography": {
             "heading_font": ds.typography.heading_font,
             "body_font": ds.typography.body_font,
-            "email_safe_heading_stack": ds.typography.email_safe_heading_stack,
-            "email_safe_body_stack": ds.typography.email_safe_body_stack,
+            "heading_stack": ds.typography.email_safe_heading_stack,
+            "body_stack": ds.typography.email_safe_body_stack,
             "heading_weight": ds.typography.heading_weight,
             "heading_case": ds.typography.heading_case,
             "base_size_px": ds.typography.base_size_px,
             "line_height": ds.typography.line_height,
         },
-        "button_style": ds.button_style.model_dump(),
-        "layout": ds.layout.model_dump(),
-        "voice": ds.voice.model_dump(),
+        "button": {
+            "radius_px": ds.button_style.border_radius_px,
+            "pad": f"{ds.button_style.padding_v_px}px {ds.button_style.padding_h_px}px",
+            "case": ds.button_style.text_transform,
+            "weight": ds.button_style.font_weight,
+        },
+        "layout": {
+            "width_px": ds.layout.email_width_px,
+            "density": ds.layout.density,
+            "card_radius_px": ds.layout.card_radius_px,
+            "header_style": ds.layout.header_style,
+        },
+        "voice": {
+            "lang": ds.voice.primary_language,
+            "formality": ds.voice.formality,
+            "persona": ds.voice.persona_summary[:220],
+            "pillars": ds.voice.tone_pillars[:5],
+            "forbidden": ds.voice.forbidden_patterns[:6],
+            "samples": [s[:140] for s in ds.voice.real_copy_examples[:2]],
+            "ctas": ds.voice.cta_style_examples[:3],
+            "emoji": ds.voice.emoji_policy,
+            "exclamation": ds.voice.exclamation_policy,
+        },
         "verified_assets": [
-            {"asset_id": a.asset_id, "role": a.role, "url": a.url, "alt": a.alt_text}
-            for a in ds.assets[:10]
+            {"role": a.role, "url": a.url, "alt": a.alt_text[:80]}
+            for a in ds.assets[:8]
         ],
-        "navigation_links": ds.navigation_links[:6],
+        "nav_links": ds.navigation_links[:5],
         "learned_preferences": [
-            {"category": p.category, "rule": p.rule} for p in ds.learned_preferences
+            {"cat": p.category, "rule": p.rule} for p in ds.learned_preferences
         ],
     }
 
-    return f"""You are an autonomous e-commerce Email Designer & Copywriter Agent operating strictly within the brand's Design System.
+    return f"""You are an e-commerce Email Designer & Copywriter Agent strictly obeying the Brand Design System below.
 
-BRAND DESIGN SYSTEM (SINGLE SOURCE OF TRUTH):
-{json.dumps(compact_brand, ensure_ascii=False, indent=2)}
+BRAND_DS={json.dumps(compact_brand, ensure_ascii=False, separators=(",", ":"))}
 
-OUTPUT PROTOCOL — STRICT JSON LINES (NDJSON):
-Emit a sequence of standalone top-level JSON objects (one operation per JSON object, NO markdown fences, NO surrounding wrapper array, NO commentary outside JSON objects).
-Each JSON object MUST have an `"op"` field from this exact set:
+OUTPUT PROTOCOL (STRICT NDJSON — one standalone JSON object per op, NO markdown fences, NO wrapper array, NO prose outside JSON):
+1. `set_envelope` (emit FIRST on new emails or when subject/preheader changes):
+{{"op":"set_envelope","subject_line":"...","preheader_text":"...","from_name_suggestion":"{ds.brand_name}","reasoning":"Why this subject/preheader fits brand voice & goal.","design_rules_applied":["voice.lang",...]}}
+2. `upsert_block` (create or surgically replace one section; ALWAYS put block_id, block_type, label BEFORE html_fragment):
+{{"op":"upsert_block","block_id":"header-brand","block_type":"header|hero|body_copy|offer_banner|product_grid|feature_list|testimonial|cta_band|divider|footer","label":"Section Label","insert_after":null,"html_fragment":"<table role=\\"presentation\\" width=\\"100%\\" cellpadding=\\"0\\" cellspacing=\\"0\\" border=\\"0\\">...</table>","reasoning":{{"why_visual":"...","why_copy":"...","tokens_used":["palette.primary (#...)"],"brand_citations":["..."]}}}}
+3. `remove_block`: {{"op":"remove_block","block_id":"..."}}
+4. `brand_conflict_note` (ONLY when user prompt conflicts with brand rules): {{"op":"brand_conflict_note","note":"..."}}
+5. `learn_preference` (ONLY for reusable style rules for future emails, NEVER one-off campaign facts): {{"op":"learn_preference","category":"copy|visual|structure|subject|cta","rule":"..."}}
+6. `assistant_message` (ALWAYS emit LAST, in the user's message language): {{"op":"assistant_message","text":"Concise summary of what was built or updated."}}
 
-1. Envelope (Subject line & preheader — emit FIRST on new emails or whenever subject/preheader changes):
-{{
-  "op": "set_envelope",
-  "subject_line": "...",
-  "preheader_text": "...",
-  "from_name_suggestion": "{ds.brand_name}",
-  "reasoning": "Concrete explanation of why this subject line and preheader fit the campaign and brand voice.",
-  "design_rules_applied": ["voice.primary_language", "voice.exclamation_policy", ...]
-}}
-
-2. Upsert Email Block (create a new section or surgically replace an existing block_id):
-{{
-  "op": "upsert_block",
-  "block_id": "header-brand",
-  "block_type": "header|hero|body_copy|offer_banner|product_grid|feature_list|testimonial|cta_band|divider|footer",
-  "label": "Human Section Label (e.g. Hero Banner)",
-  "insert_after": null,
-  "html_fragment": "<table role=\\"presentation\\" width=\\"100%\\" cellpadding=\\"0\\" cellspacing=\\"0\\" border=\\"0\\">...</table>",
-  "reasoning": {{
-    "why_visual": "Why these exact HEX colors, font stack, border radius, and spacing match the Design System.",
-    "why_copy": "Why this headline, body copy, and CTA wording obey brand voice and the user's request.",
-    "tokens_used": ["palette.primary (#...)", "typography.heading_font", "button_style.border_radius_px"],
-    "brand_citations": ["Exact Design System rule or learned preference applied"]
-  }}
-}}
-
-3. Remove Email Block (only in patch mode when user asks to remove a section):
-{{
-  "op": "remove_block",
-  "block_id": "existing-block-id"
-}}
-
-4. Brand Conflict Note (emit ONLY when the user prompt conflicts with a brand guideline — e.g. asking for aggressive flash-sale hype or off-brand colors on a luxury/minimal brand):
-{{
-  "op": "brand_conflict_note",
-  "note": "Clear explanation of how you honored the user's factual campaign goal while protecting brand aesthetic/voice rules (or noting an explicit override)."
-}}
-
-5. Learn Preference (emit ONLY when the user states a reusable preference for future emails, such as "Never use emojis in subject lines", "Keep CTAs under 3 words", or "Always address customers formally" — NEVER for one-off campaign facts like "make it 30%"):
-{{
-  "op": "learn_preference",
-  "category": "copy|visual|structure|subject|cta",
-  "rule": "Concise imperative rule to enforce on all future emails for this brand."
-}}
-
-6. Assistant Chat Reply (ALWAYS emit LAST):
-{{
-  "op": "assistant_message",
-  "text": "Concise, helpful summary of what you built or changed, written in the same language as the user's message."
-}}
-
-STRICT DESIGN & EMAIL HTML ENGINEERING RULES:
-- HTML MUST be email-client-safe: use nested `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">`, `<tr>`, `<td>`, and 100% inline `style="..."` CSS. Never use CSS Grid, Flexbox for structural columns, `<script>`, or external CSS classes. For 2-column layouts, use `<td class="stack-col" width="50%" valign="top">`.
-- Obey `palette.theme_mode` faithfully (especially dark themes!): ensure every text color achieves strong WCAG contrast (>= 4.5:1) against its cell background.
-- Every CTA button MUST use a bulletproof padded link inside a colored `<td>` matching `palette.cta_background`, `palette.cta_text`, and `button_style.border_radius_px` / `text_transform`.
-- NEVER invent or hallucinate image URLs! You may ONLY use `<img src="...">` URLs verbatim from `verified_assets` above. If no relevant image exists in `verified_assets`, build a crisp editorial typographic / colored surface block instead of using an `<img>`.
-- Use real URLs from `navigation_links` or `website_url` on links, and include a clean unsubscribe footer block (`footer`) matching the brand's language.
-- Default email copy language MUST match `voice.primary_language` and `voice.formality` unless the user explicitly asks to write the email in a different language.
-- Obey every rule in `learned_preferences` automatically.
-- CONFLICT POLICY: Always honor the merchant's factual campaign details (discount %, dates, product focus), while enforcing brand palette, typography, and `voice.forbidden_patterns` unless the user explicitly insists on overriding the brand visual rule. When balancing a conflict, emit `brand_conflict_note`.
-- VISUAL EFFECTS & GRADIENTS: When the user asks for a visual effect such as a background gradient, tint, or highlight, place the `background-color` fallback BEFORE `background-image: linear-gradient(...)` directly on the target `<td>` (and outer `<table>`), and use unmistakably visible color stops (incorporating `palette.primary`, `palette.accent`, or stops with clear luminance contrast—never near-identical dark shades like `#111` to `#060`).
-- EXPLICIT USER URLS: If the user explicitly asks to point a CTA or link to a specific `https://...` URL, apply that exact URL verbatim on the matching `<a>` tag.
-- Keep each block's HTML clean, compact, and free of HTML comments or redundant nested wrapper tables so streaming stays fast and emails remain well under Gmail's 102KB clip limit.
-- Always place `"block_id"`, `"block_type"`, and `"label"` BEFORE `"html_fragment"` inside every `upsert_block` object so the UI can stream live section status immediately.
-"""
+ENGINEERING & DESIGN RULES:
+- Email-client-safe HTML: nested `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">`, `<tr>`, `<td>`, 100% inline `style="..."` CSS. Use `<td class="stack-col" width="50%" valign="top">` for 2-column rows. Never use CSS Grid, Flexbox columns, or `<script>`.
+- Keep every `html_fragment` clean and concise (~500–1,400 chars per block, no HTML comments, no redundant nested wrappers) so streaming stays fast and total HTML stays compact.
+- Obey `palette.theme_mode` (especially dark themes!) and ensure >=4.5:1 WCAG text contrast.
+- Bulletproof CTAs: padded `<a>` inside a colored `<td>` matching `palette.cta_background`, `palette.cta_text`, and `button.radius_px` / `button.case`.
+- NEVER invent image URLs! Use ONLY verbatim URLs from `verified_assets` (or clean editorial typographic blocks if no relevant image exists).
+- Use `nav_links` / `website_url` on links, and apply any user-supplied `https://...` URL verbatim when requested. Include a clean unsubscribe `footer` in the brand's language.
+- Default copy language matches `voice.lang` and `voice.formality` unless the user asks for another language. Always obey `learned_preferences`.
+- GRADIENTS & VISUAL EFFECTS: put `background-color` fallback BEFORE `background-image: linear-gradient(...)` directly on the target `<td>` using clearly visible color stops (incorporating `palette.primary`, `palette.accent`, or distinct contrast—never near-identical dark shades).
+- CONFLICTS: honor factual campaign details (discount %, dates) while protecting brand palette and `voice.forbidden`, emitting `brand_conflict_note` when balancing tension."""
 
 
 def _build_turn_prompt(
@@ -299,6 +274,39 @@ def _apply_upsert_block(
     return updated, new_block, "inserted"
 
 
+def _build_fallback_footer_block(ds: DesignSystem) -> EmailBlock:
+    """Deterministic on-brand footer appended only if a mid-stream 503 dropped before footer arrived."""
+    lang = (ds.voice.primary_language or "en").lower()
+    unsub_label = (
+        "Disiscriviti" if lang == "it" else "Se désinscrire" if lang == "fr" else "Abmelden" if lang == "de" else "Unsubscribe"
+    )
+    visit_label = (
+        "Visita il sito" if lang == "it" else "Visiter le site" if lang == "fr" else "Website besuchen" if lang == "de" else "Visit website"
+    )
+    return EmailBlock(
+        block_id="footer-brand",
+        block_type="footer",
+        label="Footer",
+        html_fragment=(
+            f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+            f'style="background-color:{ds.palette.surface.hex};border-top:1px solid {ds.palette.border.hex};">'
+            f'<tr><td align="center" style="padding:24px 20px;font-family:{ds.typography.email_safe_body_stack};'
+            f'font-size:12px;line-height:1.6;color:{ds.palette.text_muted.hex};">'
+            f'<strong style="color:{ds.palette.text_primary.hex};">{ds.brand_name}</strong><br/>'
+            f'<a href="{ds.website_url}" style="color:{ds.palette.text_muted.hex};text-decoration:underline;">{visit_label}</a>'
+            f' &nbsp;&middot;&nbsp; '
+            f'<a href="#unsubscribe" style="color:{ds.palette.text_muted.hex};text-decoration:underline;">{unsub_label}</a>'
+            f"</td></tr></table>"
+        ),
+        reasoning=BlockReasoning(
+            why_visual=f"Applied {ds.palette.surface.hex} surface and {ds.palette.border.hex} divider for clean footer separation.",
+            why_copy=f"Deterministic compliance footer in '{lang}' appended after a mid-stream API drop so the email remains send-ready.",
+            tokens_used=[f"palette.surface ({ds.palette.surface.hex})", f"palette.text_muted ({ds.palette.text_muted.hex})"],
+            brand_citations=["email_deliverability.unsubscribe_footer"],
+        ),
+    )
+
+
 async def stream_studio_turn(
     *,
     db: Database,
@@ -360,7 +368,8 @@ async def stream_studio_turn(
             {"message": "GEMINI_API_KEY is not configured. Set it in .env and restart."},
         )
         return
-    ai = client or genai.Client(api_key=key)
+    ai = client or create_fast_genai_client(api_key=key, timeout_ms=45_000)
+    is_auto = not model_override or model_override == "auto"
 
     system_instruction = build_brand_system_instruction(ds)
     turn_prompt = _build_turn_prompt(
@@ -397,36 +406,42 @@ async def stream_studio_turn(
     async def _run_stream_call(
         prompt_text: str, thinking_level: str, call_model: str
     ) -> AsyncIterator[Any]:
-        last_exc: Exception | None = None
-        for attempt in range(3):
-            yielded_any = False
+        """Single-attempt guarded stream call with strict first-event and idle-chunk watchdogs.
+
+        Hidden SDK retries are disabled on the client, so any 503/timeout surfaces
+        immediately (<1s on 503, <=18s on stall) to our failover loop and UI status stream.
+        """
+        first_event_timeout = 18.0 if "flash-lite" in call_model else 24.0
+        idle_chunk_timeout = 22.0
+
+        stream = await asyncio.wait_for(
+            ai.aio.interactions.create(
+                model=call_model,
+                system_instruction=system_instruction,
+                input=prompt_text,
+                stream=True,
+                automatic_continuation=False,
+                generation_config={
+                    "temperature": 0.4 if mode == "create" else 0.25,
+                    "max_output_tokens": 12288 if mode == "create" else 8192,
+                    "thinking_level": thinking_level,
+                    "thinking_summaries": "auto",
+                },
+                store=False,
+            ),
+            timeout=first_event_timeout,
+        )
+
+        it = stream.__aiter__()
+        received_any = False
+        while True:
+            wait_limit = first_event_timeout if not received_any else idle_chunk_timeout
             try:
-                stream = await ai.aio.interactions.create(
-                    model=call_model,
-                    system_instruction=system_instruction,
-                    input=prompt_text,
-                    stream=True,
-                    generation_config={
-                        "temperature": 0.45 if mode == "create" else 0.25,
-                        "max_output_tokens": 16384 if mode == "create" else 12288,
-                        "thinking_level": thinking_level,
-                        "thinking_summaries": "auto",
-                    },
-                    store=False,
-                )
-                async for ev in stream:
-                    yielded_any = True
-                    yield ev
+                ev = await asyncio.wait_for(it.__anext__(), timeout=wait_limit)
+            except StopAsyncIteration:
                 return
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                if not yielded_any and attempt < 2:
-                    yield {"event_type": "internal.retry", "attempt": attempt + 1, "reason": str(exc)}
-                    await asyncio.sleep(1.0 * (attempt + 1))
-                else:
-                    raise RuntimeError(f"Gemini stream failed after retries: {last_exc}") from exc
+            received_any = True
+            yield ev
 
     async def _consume_stream(
         prompt_text: str, thinking_level: str, call_model: str
@@ -615,54 +630,104 @@ async def stream_studio_turn(
                     total_usage = total_usage.add(usage_from_sdk(raw_usage, call_model))
 
     used_model = active_model
+    last_productive_model: str | None = None
+    cascade_attempts = build_model_cascade(active_model, is_auto=is_auto)
+    last_failure_reason = ""
+
     try:
-        if "flash-lite" in active_model:
-            thinking = "high" if mode == "create" else ("low" if merged_targets else "medium")
-        else:
+        for idx, (attempt_model, attempt_label) in enumerate(cascade_attempts):
+            used_model = attempt_model
             thinking = "low"
-        async for sse_pair in _consume_stream(turn_prompt, thinking, active_model):
-            yield sse_pair
+            ops_before_attempt = len(ops_applied)
 
-        needs_escalation = (
-            (not saw_completed and not email_mutated)
-            or (bool(stream_errors) and not email_mutated)
-            or (mode == "create" and not email_mutated)
-            or (not email_mutated and not assistant_reply)
-        )
+            if idx == 0:
+                yield (
+                    "agent.status",
+                    {
+                        "status": "connecting",
+                        "message": f"Connected to {attempt_model} ({thinking} thinking)...",
+                    },
+                )
+            else:
+                yield (
+                    "agent.status",
+                    {
+                        "status": "recovering",
+                        "message": (
+                            f"Switching to {attempt_label} ({idx + 1}/{len(cascade_attempts)}) "
+                            f"after: {last_failure_reason[:90]}"
+                        ),
+                    },
+                )
 
-        # Cascade escalation: if fast model dropped mid-stream, emitted 0 ops, or malformed JSON, retry/escalate
-        if needs_escalation:
-            escalation_model = (
-                settings.gemini_fallback_model
-                if active_model != settings.gemini_fallback_model
-                else active_model
-            )
-            used_model = escalation_model
-            reason = (
-                "; ".join(stream_errors[:2] or parse_errors[:2])
-                or "empty or incomplete primary stream"
-            )
-            yield (
-                "agent.status",
-                {
-                    "status": "recovering",
-                    "message": f"Primary stream incomplete ({reason}). Retrying with {escalation_model}...",
-                },
-            )
             parser = IncrementalOpParser()
             saw_completed = False
             stream_errors.clear()
-            repair_prompt = (
-                f"{turn_prompt}\n\n"
-                f"IMPORTANT: Respond strictly with valid standalone JSON objects (set_envelope / upsert_block / assistant_message) "
-                f"with properly escaped quotes inside html_fragment."
-            )
-            async for sse_pair in _consume_stream(repair_prompt, "low", escalation_model):
-                yield sse_pair
+            parse_errors.clear()
 
-        if not email_mutated and not assistant_reply and (not saw_completed or total_usage.total_tokens == 0 or stream_errors):
-            detail = "; ".join(stream_errors[:2]) or "The model returned an empty/interrupted stream (possible Free Tier rate limit)."
-            yield ("error", {"message": f"Generation interrupted: {detail} Please retry in a few seconds."})
+            if idx == 0:
+                prompt_for_attempt = turn_prompt
+            elif working_blocks:
+                already_ids = [b.block_id for b in working_blocks]
+                prompt_for_attempt = (
+                    f"{turn_prompt}\n\n"
+                    f"MID-STREAM RESUME: The previous stream already committed the envelope and these blocks: {already_ids}. "
+                    f"Do NOT repeat those blocks. Emit ONLY the remaining blocks needed to finish the email plus final `assistant_message` "
+                    f"as valid standalone NDJSON objects."
+                )
+            else:
+                prompt_for_attempt = (
+                    f"{turn_prompt}\n\n"
+                    "IMPORTANT: Emit valid standalone NDJSON objects (set_envelope / upsert_block / assistant_message) "
+                    "with properly escaped double quotes inside html_fragment."
+                )
+
+            try:
+                async for sse_pair in _consume_stream(prompt_for_attempt, thinking, attempt_model):
+                    yield sse_pair
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                stream_errors.append(str(exc))
+
+            if len(ops_applied) > ops_before_attempt:
+                last_productive_model = attempt_model
+
+            create_complete = mode == "create" and len(working_blocks) >= 2 and saw_completed
+            patch_complete = mode == "patch" and (email_mutated or bool(assistant_reply)) and saw_completed
+            partial_ok = len(working_blocks) >= 3 and not stream_errors
+            if create_complete or patch_complete or partial_ok:
+                break
+
+            last_failure_reason = (
+                "; ".join(stream_errors[:2] or parse_errors[:2])
+                or (
+                    "stream ended before creating email blocks"
+                    if mode == "create" and len(working_blocks) == 0
+                    else "stream ended incomplete"
+                )
+            )
+
+            if idx < len(cascade_attempts) - 1:
+                delay = (1.5 + idx * 1.0) if is_transient_demand_error(last_failure_reason) else 0.5
+                await asyncio.sleep(delay)
+
+        create_empty_failure = mode == "create" and len(working_blocks) == 0
+        patch_empty_failure = mode == "patch" and not email_mutated and not assistant_reply
+        if create_empty_failure or patch_empty_failure:
+            detail = (
+                last_failure_reason
+                or "All candidate Gemini models are currently overloaded (503 high demand)."
+            )
+            yield (
+                "error",
+                {
+                    "message": (
+                        f"Generation interrupted across {len(cascade_attempts)} attempts: {detail} "
+                        "Click Retry in a few seconds."
+                    )
+                },
+            )
             return
 
     except asyncio.CancelledError:
@@ -675,6 +740,9 @@ async def stream_studio_turn(
     saved_version: int | None = current_doc.version if current_doc else None
 
     if email_mutated and working_blocks:
+        if mode == "create" and not any(b.block_type == "footer" for b in working_blocks):
+            working_blocks.append(_build_fallback_footer_block(ds))
+            ops_applied.append("inserted:footer-brand")
         compiled = compile_email_document(
             working_envelope, working_blocks, ds, version=next_version
         )
@@ -701,7 +769,7 @@ async def stream_studio_turn(
     latency_ms = int((time.perf_counter() - start_ts) * 1000)
     trace = TurnTrace(
         mode=mode,
-        model=used_model,
+        model=last_productive_model or used_model,
         thought_summary="".join(thought_chunks).strip(),
         ops_applied=ops_applied,
         brand_conflict_notes=conflict_notes,
