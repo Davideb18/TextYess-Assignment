@@ -290,10 +290,10 @@ def _normalize_buttons(raw_buttons: list[dict[str, Any]]) -> list[dict[str, Any]
 
 def _compress_screenshot(png_bytes: bytes) -> str:
     img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
-    if img.width > 1024:
-        img.thumbnail((1024, 1280), Image.Resampling.LANCZOS)
+    if img.width > 800:
+        img.thumbnail((800, 1000), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=74, optimize=True)
+    img.save(buf, format="JPEG", quality=68, optimize=True)
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 

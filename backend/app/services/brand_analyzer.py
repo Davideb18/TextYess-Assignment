@@ -186,12 +186,17 @@ async def synthesize_design_system(
         ],
     }
 
+    schema = build_gemini_json_schema(DesignSystemDraft)
+    compact_schema_str = json.dumps(schema, separators=(",", ":"))
+
     input_blocks: list[dict[str, Any]] = [
         {
             "type": "text",
             "text": (
                 "Synthesize the brand's structured Email Design System from the telemetry and attached media below. "
-                "Output strictly valid JSON matching the required schema.\n\n"
+                "Output ONLY valid JSON matching this JSON schema exactly (no markdown fences, no extra keys):\n"
+                f"SCHEMA={compact_schema_str}\n\n"
+                "EVIDENCE="
                 + json.dumps(evidence_payload, ensure_ascii=False, separators=(",", ":"))
             ),
         }
@@ -243,22 +248,22 @@ async def synthesize_design_system(
                         f"Uploaded PDF '{doc.filename}' fell back to extracted text mode."
                     )
 
-        schema = build_gemini_json_schema(DesignSystemDraft)
         last_error: Exception | None = None
         interaction: Any = None
         draft: DesignSystemDraft | None = None
         used_model = active_model
 
-        # Fast fail-over cascade with strict per-attempt watchdog so Setup never hangs silently
+        # Fast fail-over cascade using JSON mode (avoids 25-40s server-side grammar compilation)
+        # while enforcing 100% strict Pydantic validation locally in <1ms.
         cascade_models = build_model_cascade(active_model, is_auto=True)
 
         for attempt, (attempt_model, attempt_label) in enumerate(cascade_models):
-            attempt_thinking = "medium" if "flash-lite" in attempt_model else "low"
-            per_call_timeout = 32.0 if "flash-lite" in attempt_model else 42.0
+            per_call_timeout = 30.0 if "flash-lite" in attempt_model else 48.0
             try:
                 if attempt > 0 and on_status is not None:
+                    reason_short = str(last_error or "API congestion")[:85]
                     await on_status(
-                        f"Retrying synthesis via {attempt_label} after brief API congestion..."
+                        f"Switching to {attempt_label} ({attempt + 1}/{len(cascade_models)}) after: {reason_short}"
                     )
                 used_model = attempt_model
                 interaction = await asyncio.wait_for(
@@ -270,12 +275,11 @@ async def synthesize_design_system(
                         response_format={
                             "type": "text",
                             "mime_type": "application/json",
-                            "schema": schema,
                         },
                         generation_config={
                             "temperature": 0.2,
-                            "max_output_tokens": 12288,
-                            "thinking_level": attempt_thinking,
+                            "max_output_tokens": 8192,
+                            "thinking_level": "low",
                         },
                         store=False,
                     ),
@@ -287,7 +291,7 @@ async def synthesize_design_system(
             except Exception as exc:
                 last_error = exc
                 if attempt < len(cascade_models) - 1:
-                    await asyncio.sleep(1.2 if attempt == 0 else 0.8)
+                    await asyncio.sleep(1.0 if attempt == 0 else 0.6)
                 else:
                     raise RuntimeError(
                         f"Gemini brand synthesis failed across cascade ({attempt_model}): {exc}"
