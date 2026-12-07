@@ -16,9 +16,11 @@ MODEL_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
     "gemini-4-neon": {"input": 3.00, "cached_input": 0.15, "output": 15.00},
     "gemini-4-carbon": {"input": 4.00, "cached_input": 0.20, "output": 20.00},
     "gemini-3.8-flash": {"input": 0.75, "cached_input": 0.075, "output": 3.75},
+    "gemini-3.7-flash": {"input": 0.75, "cached_input": 0.075, "output": 3.75},
     "gemini-3.6-flash": {"input": 0.75, "cached_input": 0.075, "output": 3.75},
     "gemini-3.5-flash": {"input": 0.50, "cached_input": 0.05, "output": 3.00},
     "gemini-3.5-flash-lite": {"input": 0.30, "cached_input": 0.03, "output": 2.50},
+    "gemini-2.5-flash": {"input": 0.30, "cached_input": 0.03, "output": 2.50},
     "gemini-decision-1": {"input": 0.10, "cached_input": 0.01, "output": 0.00},
 }
 

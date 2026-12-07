@@ -13,10 +13,13 @@ from google import genai
 from app.config import settings
 
 # Default cascade across independent Gemini capacity pools for high availability under 503/429 spikes.
+# gemini-2.5-flash sits immediately after flash-lite as a GA, low-congestion Free-Tier-friendly pool.
 DEFAULT_FAILOVER_CHAIN: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
     "gemini-3.5-flash",
     "gemini-3.6-flash",
+    "gemini-3.7-flash",
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
 )

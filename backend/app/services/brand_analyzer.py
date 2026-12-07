@@ -291,7 +291,8 @@ async def synthesize_design_system(
             except Exception as exc:
                 last_error = exc
                 if attempt < len(cascade_models) - 1:
-                    await asyncio.sleep(1.0 if attempt == 0 else 0.6)
+                    next_model = cascade_models[attempt + 1][0]
+                    await asyncio.sleep(0.3 if next_model != attempt_model else 1.0)
                 else:
                     raise RuntimeError(
                         f"Gemini brand synthesis failed across cascade ({attempt_model}): {exc}"

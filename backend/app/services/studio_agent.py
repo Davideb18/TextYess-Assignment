@@ -709,7 +709,11 @@ async def stream_studio_turn(
             )
 
             if idx < len(cascade_attempts) - 1:
-                delay = (1.5 + idx * 1.0) if is_transient_demand_error(last_failure_reason) else 0.5
+                next_model = cascade_attempts[idx + 1][0]
+                if next_model != attempt_model:
+                    delay = 0.3
+                else:
+                    delay = 1.2 if is_transient_demand_error(last_failure_reason) else 0.4
                 await asyncio.sleep(delay)
 
         create_empty_failure = mode == "create" and len(working_blocks) == 0

@@ -153,7 +153,12 @@ async def verify_email_render(
                 "forbidden_patterns": ds.voice.forbidden_patterns,
             }
             last_audit_err: Exception | None = None
-            for candidate_model in (audit_model, "gemini-3.5-flash", "gemini-3.6-flash"):
+            for candidate_model in (
+                audit_model,
+                "gemini-2.5-flash",
+                "gemini-3.5-flash",
+                "gemini-3.6-flash",
+            ):
                 try:
                     interaction = await asyncio.wait_for(
                         ai.aio.interactions.create(
