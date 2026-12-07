@@ -207,7 +207,7 @@ export async function streamStudioMessage(
   model: string | undefined,
   onEvent: SseHandler,
   signal?: AbortSignal,
-  targetBlockId?: string
+  targetBlockIds?: string[]
 ): Promise<void> {
   await consumeSseStream(
     `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
@@ -217,7 +217,7 @@ export async function streamStudioMessage(
       body: JSON.stringify({
         message,
         model,
-        target_block_id: targetBlockId ?? null,
+        target_block_ids: targetBlockIds && targetBlockIds.length > 0 ? targetBlockIds : null,
       }),
       signal,
     },

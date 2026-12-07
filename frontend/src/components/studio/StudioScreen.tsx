@@ -118,8 +118,9 @@ export function StudioScreen({
 
   const [prompt, setPrompt] = useState("");
   const [selectedModel, setSelectedModel] = useState("auto");
-  const [chatTarget, setChatTarget] = useState<{ blockId: string; label: string } | null>(null);
+  const [chatTargets, setChatTargets] = useState<Array<{ blockId: string; label: string }>>([]);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [streamElapsedSec, setStreamElapsedSec] = useState(0);
   const [liveThought, setLiveThought] = useState("");
   const [liveStatus, setLiveStatus] = useState("");
   const [activeBlock, setActiveBlock] = useState<{ blockId: string; label: string } | null>(null);
@@ -194,6 +195,16 @@ export function StudioScreen({
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, liveThought, liveStatus]);
 
+  useEffect(() => {
+    if (!isStreaming) return;
+    const started = Date.now();
+    setStreamElapsedSec(0);
+    const id = window.setInterval(() => {
+      setStreamElapsedSec((Date.now() - started) / 1000);
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [isStreaming]);
+
   const handleNewCampaign = async () => {
     const created = await createSession(
       brand.brand_id,
@@ -218,18 +229,21 @@ export function StudioScreen({
     const content = (textOverride ?? prompt).trim();
     if (!content || !sessionId || isStreaming) return;
 
-    const activeTarget = textOverride ? null : chatTarget;
-    const displayContent = activeTarget
-      ? `[Only ${activeTarget.label}] ${content}`
-      : content;
+    const activeTargets = textOverride ? [] : chatTargets;
+    const displayContent =
+      activeTargets.length > 0
+        ? `[Only ${activeTargets.map((t) => t.label).join(" + ")}] ${content}`
+        : content;
 
     setPrompt("");
-    setChatTarget(null);
+    setChatTargets([]);
     setError(null);
     setIsStreaming(true);
     setLiveThought("");
     setLiveStatus(
-      activeTarget ? `Updating ${activeTarget.label}...` : "Thinking..."
+      activeTargets.length > 0
+        ? `Updating ${activeTargets.map((t) => t.label).join(", ")}...`
+        : "Thinking..."
     );
     setActiveBlock(null);
     setRecentlyUpdatedBlockIds([]);
@@ -329,7 +343,7 @@ export function StudioScreen({
           }
         },
         controller.signal,
-        activeTarget?.blockId
+        activeTargets.map((t) => t.blockId)
       );
     } catch (err) {
       if ((err as Error).name !== "AbortError") {
@@ -365,8 +379,14 @@ export function StudioScreen({
   };
 
   const handleEditSectionInChat = (target: { blockId: string; label: string }) => {
-    setChatTarget(target);
+    setChatTargets((prev) =>
+      prev.some((t) => t.blockId === target.blockId) ? prev : [...prev, target]
+    );
     requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const handleRemoveChatTarget = (blockId: string) => {
+    setChatTargets((prev) => prev.filter((t) => t.blockId !== blockId));
   };
 
   return (
@@ -513,9 +533,14 @@ export function StudioScreen({
           {/* Live Streaming Status Card */}
           {isStreaming && (
             <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-xs text-indigo-950">
-              <div className="flex items-center gap-2 font-medium">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
-                <span>{liveStatus || "Streaming..."}</span>
+              <div className="flex items-center justify-between gap-2 font-medium">
+                <span className="flex items-center gap-2">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
+                  <span>{liveStatus || "Streaming..."}</span>
+                </span>
+                <span className="shrink-0 font-mono text-[11px] text-indigo-600">
+                  {streamElapsedSec.toFixed(1)}s
+                </span>
               </div>
               {liveThought && (
                 <p className="mt-2 whitespace-pre-wrap border-l-2 border-indigo-300 pl-2.5 text-[11px] leading-relaxed text-slate-600">
@@ -550,19 +575,34 @@ export function StudioScreen({
             }}
             className="space-y-2"
           >
-            {chatTarget && (
-              <div className="flex items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs text-indigo-900">
-                <span>
-                  Editing only: <strong>{chatTarget.label}</strong>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setChatTarget(null)}
-                  className="rounded p-0.5 text-indigo-500 hover:bg-white hover:text-indigo-900"
-                  title="Clear section target"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+            {chatTargets.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs text-indigo-900">
+                <span className="font-medium text-indigo-700">Editing only:</span>
+                {chatTargets.map((t) => (
+                  <span
+                    key={t.blockId}
+                    className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-indigo-900"
+                  >
+                    {t.label}
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveChatTarget(t.blockId)}
+                      className="text-indigo-400 hover:text-rose-600"
+                      title={`Remove ${t.label}`}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+                {chatTargets.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setChatTargets([])}
+                    className="ml-auto text-[11px] text-indigo-500 hover:text-indigo-900"
+                  >
+                    Clear all
+                  </button>
+                )}
               </div>
             )}
             <textarea
@@ -577,8 +617,8 @@ export function StudioScreen({
                 }
               }}
               placeholder={
-                chatTarget
-                  ? `Describe how to edit "${chatTarget.label}"...`
+                chatTargets.length > 0
+                  ? `Describe how to edit ${chatTargets.map((t) => `"${t.label}"`).join(" + ")}...`
                   : blocks.length === 0
                     ? `Describe an email for ${brand.brand_name}...`
                     : "Ask for a surgical edit (e.g. 'Make it 30% and add urgency')..."

@@ -260,10 +260,19 @@ def test_fastapi_routes_and_export(tmp_path) -> None:
 
         patched = client.patch(
             f"/api/brands/{brand.brand_id}",
-            json={"tagline": "Artigianalità italiana dal 2013"},
+            json={
+                "tagline": "Artigianalità italiana dal 2013",
+                "palette": brand.palette.model_dump(),
+                "typography": {
+                    **brand.typography.model_dump(),
+                    "heading_font": "Georgia",
+                    "email_safe_heading_stack": "Georgia, serif",
+                },
+            },
         )
         assert patched.status_code == 200
         assert patched.json()["tagline"] == "Artigianalità italiana dal 2013"
+        assert patched.json()["typography"]["heading_font"] == "Georgia"
 
         sess_resp = client.post("/api/sessions", json={"brand_id": brand.brand_id})
         assert sess_resp.status_code == 200
@@ -299,9 +308,47 @@ def test_target_block_id_injects_strict_scope_lock(tmp_path) -> None:
         "Shorten headline", "patch", doc, [], target_block_id="hero-main"
     )
     assert "TARGET LOCK" in block_prompt
-    assert "block_id=`hero-main`" in block_prompt
+    assert "`hero-main`" in block_prompt
 
     env_prompt = _build_turn_prompt(
         "Make subject punchier", "patch", doc, [], target_block_id="__envelope__"
     )
     assert "Subject Line & Preheader" in env_prompt
+
+    multi_prompt = _build_turn_prompt(
+        "Tighten both", "patch", doc, [], target_block_ids=["header-brand", "hero-main"]
+    )
+    assert "`header-brand`" in multi_prompt
+    assert "`hero-main`" in multi_prompt
+
+
+@pytest.mark.asyncio
+async def test_interrupted_zero_token_stream_triggers_escalation_and_error(tmp_path) -> None:
+    db = Database(str(tmp_path / "dropped_stream.db"))
+    brand = _seed_brand(db)
+    sess = db.create_session(brand.brand_id)
+
+    # Simulate Gemini emitting only a thought delta then failing without interaction.completed
+    broken_client = _FakeAsyncClient(
+        [
+            {
+                "event_type": "step.delta",
+                "delta": {"type": "thought_summary", "content": {"type": "text", "text": "Thinking..."}},
+            },
+            {"event_type": "error", "error": {"message": "429 rate limit"}},
+        ]
+    )
+
+    events = [
+        ev
+        async for ev in stream_studio_turn(
+            db=db,
+            session_id=sess.session_id,
+            user_message="Create a newsletter",
+            client=broken_client,  # type: ignore[arg-type]
+        )
+    ]
+    names = [e[0] for e in events]
+    assert "agent.status" in names  # Escalation attempted
+    assert "error" in names  # Surfaced real error instead of 'No email changes were needed'
+    assert "turn.completed" not in names

@@ -4,9 +4,35 @@ from __future__ import annotations
 
 import ipaddress
 import socket
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 BLOCKED_HOSTS = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
+TRACKING_QUERY_PREFIXES = ("utm_", "hsa_", "gad_", "mc_")
+TRACKING_QUERY_KEYS = {
+    "gclid",
+    "gbraid",
+    "wbraid",
+    "fbclid",
+    "msclkid",
+    "yclid",
+    "ttclid",
+    "_ga",
+    "_gl",
+}
+
+
+def strip_tracking_params(url: str) -> str:
+    """Remove ad-click tracking query parameters while preserving functional query strings."""
+    parsed = urlparse(url)
+    if not parsed.query:
+        return url
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in TRACKING_QUERY_KEYS
+        and not any(k.lower().startswith(p) for p in TRACKING_QUERY_PREFIXES)
+    ]
+    return urlunparse(parsed._replace(query=urlencode(kept, doseq=True)))
 
 
 class UnsafeURLError(ValueError):
@@ -65,4 +91,4 @@ def validate_and_normalize_url(raw_url: str, *, resolve_dns: bool = True) -> str
                     f"Hostname '{hostname}' resolves to a non-public IP address and is blocked."
                 )
 
-    return cleaned
+    return strip_tracking_params(cleaned)

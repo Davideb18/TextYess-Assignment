@@ -133,12 +133,16 @@ export function App() {
         <SetupScreen
           brands={brands}
           selectedBrand={selectedBrand}
-          onSelectBrand={(b) => setSelectedBrandId(b.brand_id)}
+          onSelectBrand={(b) => {
+            if (b.brand_id !== selectedBrandId) setActiveSessionId(null);
+            setSelectedBrandId(b.brand_id);
+          }}
           onBrandExtracted={handleBrandExtracted}
           onSaveBrand={handleSaveBrand}
           onDeleteBrand={handleDeleteBrand}
           onDeletePreference={handleDeletePreference}
           onOpenStudio={(b) => {
+            if (b.brand_id !== selectedBrandId) setActiveSessionId(null);
             setSelectedBrandId(b.brand_id);
             setScreen("studio");
           }}

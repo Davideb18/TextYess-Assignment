@@ -95,9 +95,10 @@ export function ReasoningCard({
                 onEditInChat({ blockId: block.block_id, label: block.label })
               }
               className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+              title="Attach this section to your next chat edit (you can attach multiple sections)"
             >
               <MessageSquarePlus className="h-3 w-3" />
-              Edit this section in chat
+              Add section to chat edit
             </button>
             <button
               type="button"

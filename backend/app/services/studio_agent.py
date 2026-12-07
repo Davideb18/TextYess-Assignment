@@ -140,6 +140,8 @@ STRICT DESIGN & EMAIL HTML ENGINEERING RULES:
 - Default email copy language MUST match `voice.primary_language` and `voice.formality` unless the user explicitly asks to write the email in a different language.
 - Obey every rule in `learned_preferences` automatically.
 - CONFLICT POLICY: Always honor the merchant's factual campaign details (discount %, dates, product focus), while enforcing brand palette, typography, and `voice.forbidden_patterns` unless the user explicitly insists on overriding the brand visual rule. When balancing a conflict, emit `brand_conflict_note`.
+- VISUAL EFFECTS & GRADIENTS: When the user asks for a visual effect such as a background gradient, tint, or highlight, place the `background-color` fallback BEFORE `background-image: linear-gradient(...)` directly on the target `<td>` (and outer `<table>`), and use unmistakably visible color stops (incorporating `palette.primary`, `palette.accent`, or stops with clear luminance contrast—never near-identical dark shades like `#111` to `#060`).
+- EXPLICIT USER URLS: If the user explicitly asks to point a CTA or link to a specific `https://...` URL, apply that exact URL verbatim on the matching `<a>` tag.
 - Keep each block's HTML clean, compact, and free of HTML comments or redundant nested wrapper tables so streaming stays fast and emails remain well under Gmail's 102KB clip limit.
 - Always place `"block_id"`, `"block_type"`, and `"label"` BEFORE `"html_fragment"` inside every `upsert_block` object so the UI can stream live section status immediately.
 """
@@ -151,6 +153,7 @@ def _build_turn_prompt(
     current_doc: EmailDocument | None,
     history: list[ChatMessage],
     target_block_id: str | None = None,
+    target_block_ids: list[str] | None = None,
 ) -> str:
     recent_turns = [
         {"role": m.role, "content": m.content[:600]}
@@ -177,18 +180,32 @@ def _build_turn_prompt(
         for b in current_doc.blocks
     ]
 
+    targets: list[str] = list(target_block_ids or [])
+    if target_block_id and target_block_id not in targets:
+        targets.append(target_block_id)
+
     scope_lock = ""
-    if target_block_id == "__envelope__":
-        scope_lock = (
-            "TARGET LOCK: The user explicitly selected ONLY the Subject Line & Preheader (`set_envelope`). "
-            "Emit ONLY `set_envelope` and `assistant_message` (do NOT modify any email body blocks unless explicitly asked).\n\n"
-        )
-    elif target_block_id:
-        scope_lock = (
-            f"TARGET LOCK: The user explicitly selected ONLY block_id=`{target_block_id}` from the preview. "
-            f"Emit ONLY `upsert_block` for block_id=`{target_block_id}` (preserving that exact block_id) and `assistant_message`. "
-            f"Do NOT alter any other blocks or the subject line unless the user explicitly asks to.\n\n"
-        )
+    if targets:
+        wants_envelope = "__envelope__" in targets
+        block_targets = [t for t in targets if t != "__envelope__"]
+        if wants_envelope and not block_targets:
+            scope_lock = (
+                "TARGET LOCK: The user explicitly selected ONLY the Subject Line & Preheader (`set_envelope`). "
+                "Emit ONLY `set_envelope` and `assistant_message` (do NOT modify any email body blocks unless explicitly asked).\n\n"
+            )
+        elif block_targets and not wants_envelope:
+            ids_str = ", ".join(f"`{bid}`" for bid in block_targets)
+            scope_lock = (
+                f"TARGET LOCK: The user explicitly selected ONLY block_id(s): {ids_str}. "
+                f"Emit ONLY `upsert_block` for those exact block_id(s) (preserving each block_id verbatim) and `assistant_message`. "
+                f"Do NOT alter any other blocks or the subject line unless explicitly requested.\n\n"
+            )
+        else:
+            ids_str = ", ".join(f"`{bid}`" for bid in block_targets)
+            scope_lock = (
+                f"TARGET LOCK: The user explicitly selected Subject Line (`set_envelope`) AND block_id(s): {ids_str}. "
+                f"Emit ONLY `set_envelope`, `upsert_block` for those exact block_id(s), and `assistant_message`.\n\n"
+            )
 
     return (
         f"MODE: SURGICAL PATCH ON EXISTING EMAIL (version v{current_doc.version})\n"
@@ -289,10 +306,15 @@ async def stream_studio_turn(
     user_message: str,
     model_override: str | None = None,
     target_block_id: str | None = None,
+    target_block_ids: list[str] | None = None,
     client: genai.Client | None = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Stream a single Studio conversation turn as typed (event_name, payload) tuples."""
     start_ts = time.perf_counter()
+
+    merged_targets: list[str] = list(target_block_ids or [])
+    if target_block_id and target_block_id not in merged_targets:
+        merged_targets.append(target_block_id)
 
     session = db.get_session(session_id)
     if not session:
@@ -327,7 +349,7 @@ async def stream_studio_turn(
             "mode": mode,
             "model": active_model,
             "base_version": current_doc.version if current_doc else 0,
-            "target_block_id": target_block_id,
+            "target_block_ids": merged_targets,
         },
     )
 
@@ -342,7 +364,7 @@ async def stream_studio_turn(
 
     system_instruction = build_brand_system_instruction(ds)
     turn_prompt = _build_turn_prompt(
-        user_message, mode, current_doc, history, target_block_id=target_block_id
+        user_message, mode, current_doc, history, target_block_ids=merged_targets or None
     )
 
     working_envelope = (
@@ -366,6 +388,8 @@ async def stream_studio_turn(
     assistant_reply = ""
     email_mutated = False
     parse_errors: list[str] = []
+    stream_errors: list[str] = []
+    saw_completed = False
     total_usage = TokenUsage(model=active_model)
     last_interaction_id: str | None = None
     parser = IncrementalOpParser()
@@ -407,12 +431,20 @@ async def stream_studio_turn(
     async def _consume_stream(
         prompt_text: str, thinking_level: str, call_model: str
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        nonlocal working_envelope, working_blocks, assistant_reply, email_mutated, total_usage, last_interaction_id
+        nonlocal working_envelope, working_blocks, assistant_reply, email_mutated, total_usage, last_interaction_id, saw_completed
 
         async for event in _run_stream_call(prompt_text, thinking_level, call_model):
             ev_type = getattr(event, "event_type", None) or (
                 event.get("event_type") if isinstance(event, dict) else None
             )
+
+            if ev_type in ("error", "interaction.failed", "interaction.cancelled"):
+                err_obj = getattr(event, "error", None) or (
+                    event.get("error") if isinstance(event, dict) else None
+                )
+                err_msg = str(getattr(err_obj, "message", None) or err_obj or f"Stream ended with {ev_type}")
+                stream_errors.append(err_msg)
+                continue
 
             if ev_type == "internal.retry":
                 yield (
@@ -565,6 +597,13 @@ async def stream_studio_turn(
                     event.get("interaction") if isinstance(event, dict) else None
                 )
                 if inter is not None:
+                    inter_status = getattr(inter, "status", None) or (
+                        inter.get("status") if isinstance(inter, dict) else None
+                    )
+                    if inter_status != "requires_continuation":
+                        saw_completed = True
+                    if inter_status in ("failed", "cancelled"):
+                        stream_errors.append(f"Gemini interaction status: {inter_status}")
                     inter_id = getattr(inter, "id", None) or (
                         inter.get("id") if isinstance(inter, dict) else None
                     )
@@ -578,31 +617,53 @@ async def stream_studio_turn(
     used_model = active_model
     try:
         if "flash-lite" in active_model:
-            thinking = "high" if mode == "create" else ("low" if target_block_id else "medium")
+            thinking = "high" if mode == "create" else ("low" if merged_targets else "medium")
         else:
             thinking = "low"
         async for sse_pair in _consume_stream(turn_prompt, thinking, active_model):
             yield sse_pair
 
-        # Cascade escalation: if fast model produced malformed output with zero usable ops, repair with fallback model
-        if not email_mutated and not assistant_reply and parse_errors:
-            escalation_model = settings.gemini_fallback_model
+        needs_escalation = (
+            (not saw_completed and not email_mutated)
+            or (bool(stream_errors) and not email_mutated)
+            or (mode == "create" and not email_mutated)
+            or (not email_mutated and not assistant_reply)
+        )
+
+        # Cascade escalation: if fast model dropped mid-stream, emitted 0 ops, or malformed JSON, retry/escalate
+        if needs_escalation:
+            escalation_model = (
+                settings.gemini_fallback_model
+                if active_model != settings.gemini_fallback_model
+                else active_model
+            )
             used_model = escalation_model
+            reason = (
+                "; ".join(stream_errors[:2] or parse_errors[:2])
+                or "empty or incomplete primary stream"
+            )
             yield (
                 "agent.status",
                 {
                     "status": "recovering",
-                    "message": f"Escalating to {escalation_model} to repair malformed output frame...",
+                    "message": f"Primary stream incomplete ({reason}). Retrying with {escalation_model}...",
                 },
             )
             parser = IncrementalOpParser()
+            saw_completed = False
+            stream_errors.clear()
             repair_prompt = (
                 f"{turn_prompt}\n\n"
-                f"NOTE: Your previous attempt had JSON formatting errors ({'; '.join(parse_errors[:2])}). "
-                f"Respond strictly with valid standalone JSON objects (properly escaped double quotes inside html_fragment)."
+                f"IMPORTANT: Respond strictly with valid standalone JSON objects (set_envelope / upsert_block / assistant_message) "
+                f"with properly escaped quotes inside html_fragment."
             )
             async for sse_pair in _consume_stream(repair_prompt, "low", escalation_model):
                 yield sse_pair
+
+        if not email_mutated and not assistant_reply and (not saw_completed or total_usage.total_tokens == 0 or stream_errors):
+            detail = "; ".join(stream_errors[:2]) or "The model returned an empty/interrupted stream (possible Free Tier rate limit)."
+            yield ("error", {"message": f"Generation interrupted: {detail} Please retry in a few seconds."})
+            return
 
     except asyncio.CancelledError:
         return

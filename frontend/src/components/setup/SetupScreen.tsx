@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -30,6 +30,7 @@ interface SetupScreenProps {
 interface StageItem {
   step: string;
   label: string;
+  progress: number;
 }
 
 export function SetupScreen({
@@ -46,10 +47,24 @@ export function SetupScreen({
   const [files, setFiles] = useState<File[]>([]);
   const [extracting, setExtracting] = useState(false);
   const [stages, setStages] = useState<StageItem[]>([]);
+  const [progressPct, setProgressPct] = useState(0);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [showNewForm, setShowNewForm] = useState<boolean>(brands.length === 0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!extracting) return;
+    const started = Date.now();
+    setElapsedSec(0);
+    const id = window.setInterval(() => {
+      setElapsedSec((Date.now() - started) / 1000);
+      // Smoothly inch progress forward while Gemini is synthesizing so bar never looks frozen
+      setProgressPct((prev) => (prev < 92 ? Math.min(92, prev + 0.6) : prev));
+    }, 300);
+    return () => window.clearInterval(id);
+  }, [extracting]);
 
   const handleFilesSelected = (incoming: FileList | null) => {
     if (!incoming) return;
@@ -71,6 +86,7 @@ export function SetupScreen({
 
     setError(null);
     setStages([]);
+    setProgressPct(8);
     setExtracting(true);
     const controller = new AbortController();
     abortRef.current = controller;
@@ -83,8 +99,11 @@ export function SetupScreen({
           if (eventName === "stage") {
             const step = String(data.step || "");
             const label = String(data.label || "");
-            setStages((prev) => [...prev, { step, label }]);
+            const progress = Number(data.progress || 0);
+            if (progress > 0) setProgressPct((p) => Math.max(p, progress));
+            setStages((prev) => [...prev, { step, label, progress }]);
           } else if (eventName === "design_system.ready") {
+            setProgressPct(100);
             const brand = data.brand as unknown as DesignSystem;
             const defaultSession = data.default_session as unknown as SessionSummary;
             onBrandExtracted(brand, defaultSession);
@@ -121,18 +140,19 @@ export function SetupScreen({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left Sidebar: Saved Brands */}
         <aside className="space-y-3 lg:col-span-3">
-          <div className="flex items-center justify-between">
+          <button
+            type="button"
+            onClick={() => setShowNewForm(true)}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-indigo-700"
+          >
+            <Plus className="h-4 w-4" />
+            New Brand
+          </button>
+
+          <div className="flex items-center justify-between pt-1">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
               Learned Brands ({brands.length})
             </h2>
-            <button
-              type="button"
-              onClick={() => setShowNewForm(true)}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              New
-            </button>
           </div>
 
           <div className="space-y-2">
@@ -289,24 +309,44 @@ export function SetupScreen({
                   </div>
                 )}
 
-                {/* Live SSE Extraction Progress */}
-                {stages.length > 0 && (
-                  <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3.5">
-                    {stages.map((st, idx) => {
-                      const isLast = idx === stages.length - 1 && extracting;
-                      return (
-                        <div key={`${st.step}-${idx}`} className="flex items-center gap-2.5 text-xs">
-                          {isLast ? (
-                            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600" />
-                          ) : (
-                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                          )}
-                          <span className={isLast ? "font-medium text-slate-900" : "text-slate-600"}>
-                            {st.label}
-                          </span>
-                        </div>
-                      );
-                    })}
+                {/* Live SSE Extraction Progress with Percentage Bar */}
+                {(extracting || stages.length > 0) && (
+                  <div className="space-y-3 overflow-hidden rounded-xl border border-indigo-200 bg-indigo-50/40 p-4">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-indigo-950">
+                        {extracting ? "Analyzing brand identity..." : "Analysis complete"}
+                      </span>
+                      <span className="shrink-0 font-mono font-semibold text-indigo-700">
+                        {Math.round(progressPct)}% · {elapsedSec.toFixed(1)}s
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-100">
+                      <div
+                        className="h-full rounded-full bg-indigo-600 transition-all duration-300"
+                        style={{ width: `${Math.min(100, Math.max(4, progressPct))}%` }}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      {stages.map((st, idx) => {
+                        const isLast = idx === stages.length - 1 && extracting;
+                        return (
+                          <div key={`${st.step}-${idx}`} className="flex items-start gap-2.5 text-xs">
+                            {isLast ? (
+                              <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600" />
+                            ) : (
+                              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                            )}
+                            <span
+                              className={`min-w-0 break-all ${
+                                isLast ? "font-medium text-slate-900" : "text-slate-600"
+                              }`}
+                            >
+                              {st.label}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
 

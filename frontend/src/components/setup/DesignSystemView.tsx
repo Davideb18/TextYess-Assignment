@@ -24,6 +24,25 @@ interface DesignSystemViewProps {
   onOpenStudio: () => void;
 }
 
+const FONT_PRESETS: Array<{ label: string; name: string; stack: string }> = [
+  { label: "Georgia (Editorial Serif)", name: "Georgia", stack: "Georgia, 'Times New Roman', serif" },
+  { label: "Times New Roman (Classic Serif)", name: "Times New Roman", stack: "'Times New Roman', Georgia, serif" },
+  { label: "Palatino (Luxury Serif)", name: "Palatino", stack: "'Palatino Linotype', Palatino, Georgia, serif" },
+  { label: "Helvetica Neue (Clean Sans)", name: "Helvetica Neue", stack: "'Helvetica Neue', Helvetica, Arial, sans-serif" },
+  { label: "Arial (Universal Sans)", name: "Arial", stack: "Arial, Helvetica, sans-serif" },
+  { label: "Verdana (Wide Legible Sans)", name: "Verdana", stack: "Verdana, Geneva, sans-serif" },
+  { label: "Trebuchet MS (Modern Sans)", name: "Trebuchet MS", stack: "'Trebuchet MS', Helvetica, sans-serif" },
+  { label: "Courier New (Tech Monospace)", name: "Courier New", stack: "'Courier New', Courier, monospace" },
+];
+
+function stackForFont(fontName: string, fallbackStack: string): string {
+  const preset = FONT_PRESETS.find((p) => p.name.toLowerCase() === fontName.trim().toLowerCase());
+  if (preset) return preset.stack;
+  const cleaned = fontName.trim();
+  if (!cleaned) return fallbackStack;
+  return `'${cleaned}', ${fallbackStack}`;
+}
+
 const PALETTE_FIELDS: Array<{ key: keyof Omit<PaletteSpec, "theme_mode">; label: string }> = [
   { key: "background", label: "Background" },
   { key: "surface", label: "Surface" },
@@ -89,12 +108,14 @@ export function DesignSystemView({
   const [draft, setDraft] = useState<DesignSystem>(brand);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [savedFeedback, setSavedFeedback] = useState(false);
   const [newForbidden, setNewForbidden] = useState("");
 
   useEffect(() => {
     setDraft(brand);
     setDirty(false);
+    setSaveError(null);
   }, [brand]);
 
   const updateColor = (key: keyof Omit<PaletteSpec, "theme_mode">, hex: string) => {
@@ -181,8 +202,9 @@ export function DesignSystemView({
     setDirty(true);
   };
 
-  const handleSave = async () => {
+  const handleSave = async (): Promise<boolean> => {
     setSaving(true);
+    setSaveError(null);
     try {
       await onSave({
         brand_name: draft.brand_name,
@@ -198,6 +220,10 @@ export function DesignSystemView({
       setDirty(false);
       setSavedFeedback(true);
       setTimeout(() => setSavedFeedback(false), 2000);
+      return true;
+    } catch (err) {
+      setSaveError((err as Error).message || "Could not save edits.");
+      return false;
     } finally {
       setSaving(false);
     }
@@ -243,11 +269,11 @@ export function DesignSystemView({
                 href={draft.website_url}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 text-indigo-600 hover:underline"
+                className="inline-flex max-w-full items-center gap-1 break-all text-indigo-600 hover:underline"
               >
-                <Globe className="h-3.5 w-3.5" />
-                {draft.website_url}
-                <ExternalLink className="h-3 w-3" />
+                <Globe className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate max-w-[340px]">{draft.website_url}</span>
+                <ExternalLink className="h-3 w-3 shrink-0" />
               </a>
               <span>
                 Extracted with <strong>{draft.extraction_model}</strong> ·{" "}
@@ -282,17 +308,27 @@ export function DesignSystemView({
             )}
             <button
               type="button"
+              disabled={saving}
               onClick={async () => {
-                if (dirty) await handleSave();
+                if (dirty) {
+                  const ok = await handleSave();
+                  if (!ok) return;
+                }
                 onOpenStudio();
               }}
-              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-slate-800"
+              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-slate-800 disabled:opacity-50"
             >
               Open in Email Studio
               <ArrowRight className="h-4 w-4" />
             </button>
           </div>
         </div>
+
+        {saveError && (
+          <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-800">
+            Save failed: {saveError}
+          </div>
+        )}
 
         {/* Warnings */}
         {draft.warnings.length > 0 && (
@@ -499,33 +535,75 @@ export function DesignSystemView({
           <div className="grid grid-cols-2 gap-3 text-xs">
             <label className="space-y-1">
               <span className="font-medium text-slate-600">Heading Font</span>
-              <input
-                type="text"
+              <select
                 value={draft.typography.heading_font}
                 onChange={(e) => {
+                  const chosen = e.target.value;
                   setDraft((p) => ({
                     ...p,
-                    typography: { ...p.typography, heading_font: e.target.value, source: "user_override" },
+                    typography: {
+                      ...p.typography,
+                      heading_font: chosen,
+                      email_safe_heading_stack: stackForFont(
+                        chosen,
+                        "Georgia, 'Times New Roman', serif"
+                      ),
+                      source: "user_override",
+                    },
                   }));
                   setDirty(true);
                 }}
-                className="w-full rounded-md border border-slate-200 px-2.5 py-1.5 text-slate-800 focus:border-indigo-400 focus:outline-none"
-              />
+                className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-800 focus:border-indigo-400 focus:outline-none"
+              >
+                {!FONT_PRESETS.some(
+                  (p) => p.name.toLowerCase() === draft.typography.heading_font.toLowerCase()
+                ) && (
+                  <option value={draft.typography.heading_font}>
+                    {draft.typography.heading_font} (Extracted)
+                  </option>
+                )}
+                {FONT_PRESETS.map((p) => (
+                  <option key={p.name} value={p.name}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
             </label>
             <label className="space-y-1">
               <span className="font-medium text-slate-600">Body Font</span>
-              <input
-                type="text"
+              <select
                 value={draft.typography.body_font}
                 onChange={(e) => {
+                  const chosen = e.target.value;
                   setDraft((p) => ({
                     ...p,
-                    typography: { ...p.typography, body_font: e.target.value, source: "user_override" },
+                    typography: {
+                      ...p.typography,
+                      body_font: chosen,
+                      email_safe_body_stack: stackForFont(
+                        chosen,
+                        "'Helvetica Neue', Arial, sans-serif"
+                      ),
+                      source: "user_override",
+                    },
                   }));
                   setDirty(true);
                 }}
-                className="w-full rounded-md border border-slate-200 px-2.5 py-1.5 text-slate-800 focus:border-indigo-400 focus:outline-none"
-              />
+                className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-800 focus:border-indigo-400 focus:outline-none"
+              >
+                {!FONT_PRESETS.some(
+                  (p) => p.name.toLowerCase() === draft.typography.body_font.toLowerCase()
+                ) && (
+                  <option value={draft.typography.body_font}>
+                    {draft.typography.body_font} (Extracted)
+                  </option>
+                )}
+                {FONT_PRESETS.map((p) => (
+                  <option key={p.name} value={p.name}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
             </label>
             <label className="space-y-1">
               <span className="font-medium text-slate-600">Button Radius (px)</span>

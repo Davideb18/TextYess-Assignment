@@ -8,6 +8,15 @@ def test_normalizes_missing_scheme() -> None:
     assert url == "https://example.com/shop"
 
 
+def test_strips_ad_tracking_query_params_but_preserves_functional_params() -> None:
+    dirty = "https://indaweb.it/?lang=it&utm_source=adwords&gclid=Cj0KCQiAz9nY&hsa_cam=1826&gad_source=1"
+    cleaned = validate_and_normalize_url(dirty, resolve_dns=False)
+    assert cleaned == "https://indaweb.it/?lang=it"
+
+    ads_only = "https://indaweb.it/?utm_medium=ppc&gbraid=0AAAA&gclid=abc123"
+    assert validate_and_normalize_url(ads_only, resolve_dns=False) == "https://indaweb.it/"
+
+
 @pytest.mark.parametrize(
     "bad_url",
     [

@@ -6,9 +6,11 @@ import {
   Code2,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   Loader2,
   Monitor,
+  Plus,
   ShieldCheck,
   Smartphone,
   Sparkles,
@@ -103,10 +105,12 @@ export function EmailPreviewPane({
   const [selection, setSelection] = useState<ReasoningSelection>(null);
   const [copied, setCopied] = useState(false);
   const [showQaDetails, setShowQaDetails] = useState(false);
+  const [showVerifyShot, setShowVerifyShot] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const iframeInitializedRef = useRef(false);
   const inspectModeRef = useRef(inspectMode);
   inspectModeRef.current = inspectMode;
+  const boundDocRef = useRef<WeakSet<Document>>(new WeakSet());
 
   useEffect(() => {
     iframeInitializedRef.current = false;
@@ -141,19 +145,28 @@ export function EmailPreviewPane({
         const st = targetDoc.createElement("style");
         st.id = "__studio_overlay_css";
         st.textContent = OVERLAY_STYLE;
-        targetDoc.head.appendChild(st);
+        targetDoc.head?.appendChild(st);
       }
-      targetDoc.body.classList.toggle("inspect-mode", inspectModeRef.current);
+      targetDoc.body?.classList.toggle("inspect-mode", inspectModeRef.current);
 
-      if (!targetDoc.body.dataset.studioBound) {
-        targetDoc.body.dataset.studioBound = "1";
-        targetDoc.body.addEventListener("click", (ev) => {
+      // Bind on the Document itself (survives body mutations) and guard via WeakSet
+      if (!boundDocRef.current.has(targetDoc)) {
+        boundDocRef.current.add(targetDoc);
+        targetDoc.addEventListener("click", (ev) => {
           const target = ev.target as HTMLElement | null;
+          const anchor = target?.closest?.("a") as HTMLAnchorElement | null;
           const cell = target?.closest?.("[data-block-id]") as HTMLElement | null;
-          if (cell?.dataset.blockId) {
-            if (inspectModeRef.current || target?.tagName !== "A") {
-              ev.preventDefault();
+
+          // In Test Links mode (inspectMode=false) or Cmd/Ctrl+click, let real links open in a new tab
+          if (anchor && anchor.href && (!inspectModeRef.current || ev.metaKey || ev.ctrlKey)) {
+            if (cell?.dataset.blockId) {
+              setSelection({ kind: "block", blockId: cell.dataset.blockId });
             }
+            return;
+          }
+
+          if (cell?.dataset.blockId) {
+            ev.preventDefault();
             setSelection({ kind: "block", blockId: cell.dataset.blockId });
           }
         });
@@ -341,12 +354,25 @@ export function EmailPreviewPane({
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
               inspectMode
                 ? "border-indigo-300 bg-indigo-50 text-indigo-700"
-                : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                : "border-emerald-300 bg-emerald-50 text-emerald-800"
             }`}
-            title="Click any section in the email to inspect why it was designed that way"
+            title={
+              inspectMode
+                ? "Clicking any email section opens its Reasoning & Edit card (switch to Test Links to open CTA links)"
+                : "Clicking any link or CTA button opens the real URL in a new tab"
+            }
           >
-            <Eye className="h-3.5 w-3.5" />
-            Reasoning
+            {inspectMode ? (
+              <>
+                <Eye className="h-3.5 w-3.5" />
+                Inspect Sections
+              </>
+            ) : (
+              <>
+                <ExternalLink className="h-3.5 w-3.5" />
+                Test Links
+              </>
+            )}
           </button>
 
           {compiledHtml && (
@@ -445,25 +471,41 @@ export function EmailPreviewPane({
             const isUpdating = activeBlock?.blockId === b.block_id;
             const isUpdated = recentlyUpdatedBlockIds.includes(b.block_id);
             return (
-              <button
+              <div
                 key={b.block_id}
-                type="button"
-                onClick={() =>
-                  setSelection(isSelected ? null : { kind: "block", blockId: b.block_id })
-                }
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition ${
+                className={`inline-flex items-center overflow-hidden rounded-full border text-[11px] font-medium transition ${
                   isUpdating
                     ? "animate-pulse border-indigo-400 bg-indigo-100 text-indigo-800"
                     : isSelected
                       ? "border-indigo-500 bg-indigo-600 text-white"
                       : isUpdated
                         ? "border-emerald-300 bg-emerald-50 text-emerald-800"
-                        : "border-slate-200 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-700"
+                        : "border-slate-200 bg-white text-slate-600 hover:border-indigo-300"
                 }`}
               >
-                {isUpdating && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
-                {b.label}
-              </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelection(isSelected ? null : { kind: "block", blockId: b.block_id })
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-0.5"
+                >
+                  {isUpdating && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                  {b.label}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onEditInChat({ blockId: b.block_id, label: b.label })}
+                  className={`border-l px-1.5 py-0.5 transition ${
+                    isSelected
+                      ? "border-indigo-400 hover:bg-indigo-700"
+                      : "border-slate-200 text-slate-400 hover:bg-indigo-50 hover:text-indigo-700"
+                  }`}
+                  title={`Attach "${b.label}" to chat edit (supports multiple sections)`}
+                >
+                  <Plus className="h-2.5 w-2.5" />
+                </button>
+              </div>
             );
           })}
           {activeBlock && !blocks.some((b) => b.block_id === activeBlock.blockId) && (
@@ -531,8 +573,31 @@ export function EmailPreviewPane({
               </button>
             </div>
           </div>
+          <p className="mt-1 text-[11px] text-slate-600">
+            Rendered the compiled HTML in real headless Chromium at 600px Desktop and 375px Mobile to check layout overflow, image loading, and visual alignment to the brand Design System.
+          </p>
           {verification.visual_audit?.summary && (
-            <p className="mt-1.5 text-slate-700">{verification.visual_audit.summary}</p>
+            <p className="mt-1 font-medium text-slate-800">{verification.visual_audit.summary}</p>
+          )}
+          {verification.screenshot_data_uri && (
+            <div className="mt-2">
+              <button
+                type="button"
+                onClick={() => setShowVerifyShot((v) => !v)}
+                className="text-[11px] font-medium text-indigo-700 hover:underline"
+              >
+                {showVerifyShot ? "Hide Chromium render capture ▲" : "View Chromium render capture ▼"}
+              </button>
+              {showVerifyShot && (
+                <div className="mt-2 max-h-64 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2">
+                  <img
+                    src={verification.screenshot_data_uri}
+                    alt="Headless Chromium email render capture"
+                    className="mx-auto max-w-[340px] rounded border border-slate-200"
+                  />
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -574,7 +639,7 @@ export function EmailPreviewPane({
               <iframe
                 ref={iframeRef}
                 title="Live email preview"
-                sandbox="allow-same-origin"
+                sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
                 className="block w-full border-0 bg-white"
                 style={{ minHeight: "480px" }}
               />

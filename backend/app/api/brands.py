@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -67,9 +68,17 @@ async def extract_brand_stream(
 
     async def event_generator() -> AsyncIterator[str]:
         try:
+            display_host = urlparse(
+                website_url if "://" in website_url else f"https://{website_url}"
+            ).netloc or website_url[:48]
+
             yield format_sse(
                 "stage",
-                {"step": "validate", "label": "Validating URL & uploaded brand files..."},
+                {
+                    "step": "validate",
+                    "progress": 12,
+                    "label": f"Validating URL ({display_host}) and uploaded files...",
+                },
             )
             parsed_docs: list[ParsedDocument] = []
             for fname, ctype, raw in uploaded_payloads:
@@ -80,6 +89,7 @@ async def extract_brand_stream(
                     "stage",
                     {
                         "step": "documents",
+                        "progress": 26,
                         "label": f"Parsed {len(parsed_docs)} brand document(s) ({', '.join(d.filename for d in parsed_docs)}).",
                     },
                 )
@@ -88,7 +98,8 @@ async def extract_brand_stream(
                 "stage",
                 {
                     "step": "harvest",
-                    "label": f"Inspecting live DOM computed styles, fonts, assets, and screenshot from {website_url}...",
+                    "progress": 42,
+                    "label": f"Opening {display_host} in Chromium to extract CSS colors, fonts, assets & screenshot...",
                 },
             )
             harvest = await harvest_website(website_url)
@@ -97,6 +108,7 @@ async def extract_brand_stream(
                 "stage",
                 {
                     "step": "synthesize",
+                    "progress": 74,
                     "label": (
                         f"Synthesizing structured Design System with {settings.gemini_brand_model} "
                         f"({len(harvest.assets)} verified web assets, method={harvest.scrape_method})..."
@@ -104,12 +116,22 @@ async def extract_brand_stream(
                 },
             )
             ds, usage = await synthesize_design_system(harvest, parsed_docs)
+
+            yield format_sse(
+                "stage",
+                {
+                    "step": "finalize",
+                    "progress": 96,
+                    "label": "Checking WCAG contrast, resolving source conflicts, and saving Design System...",
+                },
+            )
             saved = db.save_brand(ds)
             session = db.create_session(saved.brand_id, title=f"{saved.brand_name} — Campaign 1")
 
             yield format_sse(
                 "design_system.ready",
                 {
+                    "progress": 100,
                     "brand": saved.model_dump(),
                     "default_session": session.model_dump(),
                     "usage": usage.model_dump(),
@@ -144,7 +166,7 @@ def update_brand_design_system(
         raise HTTPException(status_code=404, detail="Brand not found.")
 
     update_data = patch.model_dump(exclude_none=True)
-    merged = ds.model_copy(update=update_data)
+    merged = DesignSystem.model_validate({**ds.model_dump(), **update_data})
 
     # Recompute deterministic WCAG metrics after user edits
     merged.wcag_body_contrast = contrast_ratio(

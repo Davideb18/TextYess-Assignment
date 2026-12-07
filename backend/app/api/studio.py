@@ -31,6 +31,7 @@ class StudioMessageRequest(BaseModel):
     message: str
     model: str | None = None
     target_block_id: str | None = None
+    target_block_ids: list[str] | None = None
 
 
 @router.post("/sessions", response_model=SessionSummary)
@@ -89,13 +90,17 @@ async def stream_session_message(
     if not db.get_session(session_id):
         raise HTTPException(status_code=404, detail="Session not found.")
 
+    merged_targets: list[str] = list(payload.target_block_ids or [])
+    if payload.target_block_id and payload.target_block_id not in merged_targets:
+        merged_targets.append(payload.target_block_id)
+
     async def event_generator() -> AsyncIterator[str]:
         async for ev_name, ev_data in stream_studio_turn(
             db=db,
             session_id=session_id,
             user_message=payload.message.strip(),
             model_override=payload.model,
-            target_block_id=payload.target_block_id,
+            target_block_ids=merged_targets or None,
         ):
             if await request.is_disconnected():
                 break
