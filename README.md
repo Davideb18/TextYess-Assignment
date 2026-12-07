@@ -171,10 +171,10 @@ Why a **cascading multi-model router** instead of a single flagship model everyw
   - **Mid-stream block resumption**: If a `503` drops a `create` stream after 2–3 blocks have already rendered in the UI, the failover attempt passes the already-committed `block_id` list and asks the fallback model to emit only the remaining blocks (plus a deterministic on-brand footer safety net if all fallbacks are overloaded).
   - **Playwright & prompt latency cuts**: Blocking third-party ad/analytics trackers and video streams during Playwright harvest cut scrape time to `~4.0–4.6s` (`unipd.it`, 10 assets); stripping ad-click params (`utm_*`, `gclid`, `hsa_*`) and compacting `DesignSystem` JSON shrank Studio `system_instruction` by ~42% (`11.5KB` -> `6.7KB`).
   - **Step routing**:
-    1. **Setup Design System**: `gemini-3.5-flash-lite` (`medium`) -> `gemini-3.8-flash` -> `gemini-4-hydrogen` (`~15–30s`, `~$0.010`).
-    2. **Studio `create` & `patch`**: `gemini-3.5-flash-lite` (`low`) -> `gemini-3.8-flash` -> `gemini-3.5-flash-lite` retry -> `gemini-4-hydrogen` (`first_visual ~3.5s`, targeted single-block patch `~2.1s`, `$0.0038`).
-    3. **Studio `Verify Render` visual QA**: Playwright `600px`/`375px` + `gemini-3.5-flash-lite` (`low`, `16s` watchdog; non-fatal fallback to deterministic checks in `~6s` if LLM is busy).
-    4. **Manual override**: Users can explicitly pick `Gemini 3.8 Flash`, `Gemini 4 Hydrogen`, or `Gemini 4 Carbon` per turn in Studio.
+    1. **Setup Design System**: `gemini-3.5-flash-lite` (`medium`) -> `gemini-3.5-flash` -> `gemini-3.6-flash` -> `gemini-3.8-flash` -> `gemini-4-hydrogen` (`~$0.008–$0.011`).
+    2. **Studio `create` & `patch`**: `gemini-3.5-flash-lite` (`low`) -> `gemini-3.5-flash` -> `gemini-3.6-flash` -> `gemini-3.8-flash` -> `gemini-4-hydrogen` (live `unipd.it` test: 5-block email completed in `19.9s` via mid-stream failover to `gemini-3.5-flash`, targeted single-block patch `2.9s`, `$0.0035`).
+    3. **Studio `Verify Render` visual QA**: Playwright `600px`/`375px` + `gemini-3.5-flash-lite` -> `gemini-3.5-flash` -> `gemini-3.6-flash` (`16s` watchdog; non-fatal fallback to deterministic checks if LLM is busy; live `unipd.it` run: `0px` desktop/mobile overflow, `5/5` visual fit).
+    4. **Manual override**: Users can explicitly pick `Gemini 3.5 Flash`, `Gemini 3.6 Flash`, `Gemini 4 Hydrogen`, or `Gemini 4 Carbon` per turn in Studio.
 
 | Operation | Model & Thinking | Live Measured Run | Measured Cost (USD) |
 | :--- | :--- | :--- | :--- |

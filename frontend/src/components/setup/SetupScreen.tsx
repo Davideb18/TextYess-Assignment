@@ -322,18 +322,38 @@ export function SetupScreen({
 
                 {/* Live SSE Extraction Progress with Percentage Bar */}
                 {(extracting || stages.length > 0) && (
-                  <div className="space-y-3 overflow-hidden rounded-xl border border-indigo-200 bg-indigo-50/40 p-4">
+                  <div
+                    className={`space-y-3 overflow-hidden rounded-xl border p-4 ${
+                      error && !extracting
+                        ? "border-rose-200 bg-rose-50/40"
+                        : "border-indigo-200 bg-indigo-50/40"
+                    }`}
+                  >
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-indigo-950">
-                        {extracting ? "Analyzing brand identity..." : "Analysis complete"}
+                      <span
+                        className={`font-semibold ${
+                          error && !extracting ? "text-rose-900" : "text-indigo-950"
+                        }`}
+                      >
+                        {extracting
+                          ? "Analyzing brand identity..."
+                          : error
+                            ? "Extraction interrupted"
+                            : "Analysis complete"}
                       </span>
-                      <span className="shrink-0 font-mono font-semibold text-indigo-700">
+                      <span
+                        className={`shrink-0 font-mono font-semibold ${
+                          error && !extracting ? "text-rose-700" : "text-indigo-700"
+                        }`}
+                      >
                         {Math.round(progressPct)}% · {elapsedSec}s
                       </span>
                     </div>
                     <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-100">
                       <div
-                        className="h-full rounded-full bg-indigo-600 transition-all duration-700 ease-out"
+                        className={`h-full rounded-full transition-all duration-700 ease-out ${
+                          error && !extracting ? "bg-rose-500" : "bg-indigo-600"
+                        }`}
                         style={{ width: `${Math.min(100, Math.max(4, progressPct))}%` }}
                       />
                     </div>

@@ -152,48 +152,56 @@ async def verify_email_render(
                 "voice_pillars": ds.voice.tone_pillars,
                 "forbidden_patterns": ds.voice.forbidden_patterns,
             }
-            try:
-                interaction = await asyncio.wait_for(
-                    ai.aio.interactions.create(
-                        model=audit_model,
-                        system_instruction=(
-                            "You are a strict Email Design QA Reviewer. Inspect the rendered email screenshot "
-                            "against the brand Design System JSON. Check visual hierarchy, contrast, spacing, "
-                            "CTA visibility, and brand fidelity. If anything looks off-brand or cramped, provide "
-                            "a concise `suggested_fix_prompt` the user can send to the Studio agent."
-                        ),
-                        input=[
-                            {
+            last_audit_err: Exception | None = None
+            for candidate_model in (audit_model, "gemini-3.5-flash", "gemini-3.6-flash"):
+                try:
+                    interaction = await asyncio.wait_for(
+                        ai.aio.interactions.create(
+                            model=candidate_model,
+                            system_instruction=(
+                                "You are a strict Email Design QA Reviewer. Inspect the rendered email screenshot "
+                                "against the brand Design System JSON. Check visual hierarchy, contrast, spacing, "
+                                "CTA visibility, and brand fidelity. If anything looks off-brand or cramped, provide "
+                                "a concise `suggested_fix_prompt` the user can send to the Studio agent."
+                            ),
+                            input=[
+                                {
+                                    "type": "text",
+                                    "text": f"Brand Design System:\n{json.dumps(compact_ds, separators=(',', ':'))}\nSubject: {doc.envelope.subject_line}",
+                                },
+                                {"type": "image", "data": screenshot_b64, "mime_type": "image/png"},
+                            ],
+                            automatic_continuation=False,
+                            response_format={
                                 "type": "text",
-                                "text": f"Brand Design System:\n{json.dumps(compact_ds, separators=(',', ':'))}\nSubject: {doc.envelope.subject_line}",
+                                "mime_type": "application/json",
+                                "schema": build_gemini_json_schema(VisualAuditFeedback),
                             },
-                            {"type": "image", "data": screenshot_b64, "mime_type": "image/png"},
-                        ],
-                        automatic_continuation=False,
-                        response_format={
-                            "type": "text",
-                            "mime_type": "application/json",
-                            "schema": build_gemini_json_schema(VisualAuditFeedback),
-                        },
-                        generation_config={
-                            "temperature": 0.1,
-                            "max_output_tokens": 1536,
-                            "thinking_level": "low",
-                        },
-                        store=False,
-                    ),
-                    timeout=16.0,
-                )
-                visual_audit = VisualAuditFeedback.model_validate_json(interaction.output_text or "{}")
-                audit_usage = usage_from_sdk(getattr(interaction, "usage", None), audit_model)
-                for item in visual_audit.issues:
-                    issues.append(QAIssue(severity="warning", code="VISUAL_AUDIT_NOTE", message=item))
-            except Exception as exc:
+                            generation_config={
+                                "temperature": 0.1,
+                                "max_output_tokens": 1536,
+                                "thinking_level": "low",
+                            },
+                            store=False,
+                        ),
+                        timeout=16.0,
+                    )
+                    visual_audit = VisualAuditFeedback.model_validate_json(interaction.output_text or "{}")
+                    audit_usage = usage_from_sdk(getattr(interaction, "usage", None), candidate_model)
+                    for item in visual_audit.issues:
+                        issues.append(QAIssue(severity="warning", code="VISUAL_AUDIT_NOTE", message=item))
+                    last_audit_err = None
+                    break
+                except Exception as exc:
+                    last_audit_err = exc
+                    continue
+
+            if last_audit_err is not None and visual_audit is None:
                 issues.append(
                     QAIssue(
                         severity="info",
                         code="VISUAL_AUDIT_SKIPPED",
-                        message=f"Deterministic Playwright render checks passed, while optional AI visual audit was skipped ({exc}).",
+                        message=f"Deterministic Playwright render checks passed, while optional AI visual audit was skipped ({last_audit_err}).",
                     )
                 )
 

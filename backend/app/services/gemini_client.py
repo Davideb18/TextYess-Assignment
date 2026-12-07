@@ -12,9 +12,11 @@ from google import genai
 
 from app.config import settings
 
-# Default cascade for interactive speed + high availability under 503 spikes.
+# Default cascade across independent Gemini capacity pools for high availability under 503/429 spikes.
 DEFAULT_FAILOVER_CHAIN: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
 )
@@ -60,11 +62,7 @@ def build_model_cascade(
             chain.append((settings.gemini_studio_model, f"fallback ({settings.gemini_studio_model})"))
         return chain
 
-    attempts: list[tuple[str, str]] = [
-        (primary_model, primary_model),
-        ("gemini-3.8-flash" if primary_model != "gemini-3.8-flash" else primary_model, "failover gemini-3.8-flash"),
-        (primary_model, f"{primary_model} (retry)"),
-    ]
+    attempts: list[tuple[str, str]] = [(primary_model, primary_model)]
     for candidate in DEFAULT_FAILOVER_CHAIN:
         if all(m != candidate for m, _ in attempts):
             attempts.append((candidate, f"failover {candidate}"))

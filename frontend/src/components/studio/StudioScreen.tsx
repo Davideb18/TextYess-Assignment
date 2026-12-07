@@ -672,10 +672,11 @@ export function StudioScreen({
                 className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-600 focus:outline-none"
                 title="Auto Cascade uses Flash-Lite first and fails over rapidly to Gemini 3.8 Flash / Gemini 4 Hydrogen on 503 spikes"
               >
-                <option value="auto">Auto Cascade · Flash-Lite (fastest)</option>
-                <option value="gemini-3.8-flash">Gemini 3.8 Flash (balanced)</option>
-                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (deep / slower)</option>
-                <option value="gemini-4-carbon">Gemini 4 Carbon (flagship / slowest)</option>
+                <option value="auto">Auto Cascade · Flash-Lite → 3.5/3.6 Flash (fastest)</option>
+                <option value="gemini-3.5-flash">Gemini 3.5 Flash (fast & stable)</option>
+                <option value="gemini-3.6-flash">Gemini 3.6 Flash (balanced)</option>
+                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (deep / Paid tier)</option>
+                <option value="gemini-4-carbon">Gemini 4 Carbon (flagship / Paid tier)</option>
               </select>
 
               {isStreaming ? (
