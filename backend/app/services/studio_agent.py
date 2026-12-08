@@ -118,7 +118,7 @@ ENGINEERING & DESIGN RULES:
 - Keep every `html_fragment` clean and concise (~500–1,400 chars per block, no HTML comments, no redundant nested wrappers) so streaming stays fast and total HTML stays compact.
 - Obey `palette.theme_mode` (especially dark themes!) and ensure >=4.5:1 WCAG text contrast.
 - Bulletproof CTAs: padded `<a>` inside a colored `<td>` matching `palette.cta_background`, `palette.cta_text`, and `button.radius_px` / `button.case`. If `palette.cta_background` has low contrast against `palette.background` (e.g. white button on light canvas), add an explicit `border:1.5px solid <cta_text>` so the button boundary remains crisp.
-- ASSETS & IMAGES (DYNAMIC AI SELECTION): You are given the brand's real `verified_assets` catalog. Dynamically choose ONLY images whose `alt`/URL genuinely fits the user's campaign and the exact block copy next to it (never pair an image labeled for one product/company with a different story, and never invent image URLs). If no verified image fits a block, design a clean typographic card instead of forcing an unrelated photo.
+- ASSETS & IMAGES (DYNAMIC AI SELECTION): You are given the brand's real `verified_assets` catalog. Dynamically choose ONLY images whose `alt`/URL genuinely fits the user's campaign and the exact block copy next to it (copy each chosen `verified_assets[].url` verbatim including its full query string; never pair an image labeled for one product/company with a different story, and never invent image URLs). When the user targets or shifts to a specific audience, gender, or category (e.g. menswear, womenswear, home, audio), immediately swap the hero/feature imagery to a matching verified asset—any verified `hero`, `product`, or `lifestyle` asset whose `alt`/URL matches the request may be used in a hero block (do NOT skip a clearly matching `product`/`lifestyle` asset just because `role="hero"` entries have blank `alt` text). If no verified image fits a block, design a clean typographic card instead of forcing an unrelated photo.
 - LOGOS & HEADER CONTRAST: Inspect `tone` on `role="logo"` entries in `verified_assets`. NEVER place a `"dark_on_transparent"` logo directly on a dark cell or a `"light_on_transparent"` logo directly on a light cell; instead either render a crisp typographic brand wordmark in `palette.text_primary` or place the logo inside a subtle contrasting pill/bar (`#F8FAFC` for dark-ink logos, `#141414` for light-ink logos).
 - LINKS (DYNAMIC AI SELECTION): You are given the brand's real `verified_links` catalog (spanning nav, content, products, and footer). Dynamically pick ONLY links whose real destination matches the CTA or card label, and apply user-supplied `https://...` URLs verbatim. NEVER point multiple distinct items/stories to the same generic page (e.g. `/about`); if specific item URLs are absent from `verified_links`, omit fake per-item "Read more" links and rely on honest CTAs pointing to matching verified links or `website_url`. Include a clean unsubscribe `footer` in the brand's language using `#unsubscribe`.
 - Default copy language matches `voice.lang` and `voice.formality` unless the user asks for another language. Always obey `learned_preferences`.
@@ -407,6 +407,7 @@ async def stream_studio_turn(
 
     thought_chunks: list[str] = []
     ops_applied: list[str] = []
+    mutated_block_ids_this_turn: list[str] = []
     conflict_notes: list[str] = []
     learned_rules: list[str] = []
     assistant_reply = ""
@@ -507,6 +508,8 @@ async def stream_studio_turn(
                                 working_blocks, op
                             )
                             email_mutated = True
+                            if committed_block.block_id not in mutated_block_ids_this_turn:
+                                mutated_block_ids_this_turn.append(committed_block.block_id)
                             ops_applied.append(f"{action}:{committed_block.block_id}")
                             doc_snapshot = compile_email_document(
                                 working_envelope, working_blocks, ds, version=next_version
@@ -618,12 +621,19 @@ async def stream_studio_turn(
 
             if idx == 0:
                 prompt_for_attempt = turn_prompt
-            elif working_blocks:
+            elif mode == "create" and working_blocks:
                 already_ids = [b.block_id for b in working_blocks]
                 prompt_for_attempt = (
                     f"{turn_prompt}\n\n"
                     f"MID-STREAM RESUME: The previous stream already committed the envelope and these blocks: {already_ids}. "
                     f"Do NOT repeat those blocks. Emit ONLY the remaining blocks needed to finish the email plus final `assistant_message` "
+                    f"as valid standalone NDJSON objects."
+                )
+            elif mode == "patch" and mutated_block_ids_this_turn:
+                prompt_for_attempt = (
+                    f"{turn_prompt}\n\n"
+                    f"MID-STREAM RESUME: The previous stream already updated these blocks: {mutated_block_ids_this_turn}. "
+                    f"Do NOT repeat those already-updated blocks. Emit ONLY any remaining requested edits plus final `assistant_message` "
                     f"as valid standalone NDJSON objects."
                 )
             else:
@@ -646,7 +656,7 @@ async def stream_studio_turn(
 
             create_complete = mode == "create" and len(working_blocks) >= 2 and saw_completed
             patch_complete = mode == "patch" and (email_mutated or bool(assistant_reply)) and saw_completed
-            partial_ok = len(working_blocks) >= 3 and not stream_errors
+            partial_ok = mode == "create" and len(working_blocks) >= 3 and not stream_errors
             if create_complete or patch_complete or partial_ok:
                 break
 

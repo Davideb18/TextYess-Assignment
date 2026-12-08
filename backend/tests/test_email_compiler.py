@@ -228,3 +228,92 @@ def test_ancestor_contrast_detection_and_hash_anchor_no_blank_target() -> None:
     shop_a = soup.find("a", attrs={"href": "https://brand.example.com/shop"})
     assert unsub_a is not None and unsub_a.get("target") is None
     assert shop_a is not None and shop_a.get("target") == "_blank"
+
+
+def test_cdn_query_variation_snaps_to_verified_asset_while_blocking_ambiguous_and_fake() -> None:
+    ds = _sample_design_system(dark=False)
+    verified_cdn = "https://cdn.shop.example/files/sweater.jpg?crop=center&height=768&v=123&width=768"
+    ds.assets.extend(
+        [
+            BrandAsset(
+                asset_id="cdn_1",
+                role="product",
+                url=verified_cdn,
+                alt_text="Knit sweater",
+            ),
+            BrandAsset(
+                asset_id="dyn_1",
+                role="product",
+                url="https://cdn.shop.example/_next/image?url=%2Freal.jpg&w=640",
+                alt_text="Dynamic proxy image",
+            ),
+        ]
+    )
+    doc = compile_email_document(
+        EmailEnvelope(subject_line="CDN Snap"),
+        [
+            EmailBlock(
+                block_id="hero-cdn",
+                block_type="hero",
+                label="Hero",
+                html_fragment=(
+                    '<table role="presentation" width="100%"><tr><td>'
+                    '<img src="https://cdn.shop.example/files/sweater.jpg?width=600" alt="Sweater" />'
+                    '<img src="https://cdn.shop.example/_next/image?url=%2Ffake.jpg&w=640" alt="ProxyFake" />'
+                    '<img src="https://cdn.shop.example/files/hallucinated.jpg" alt="Fake" />'
+                    "</td></tr></table>"
+                ),
+            )
+        ],
+        ds,
+    )
+    assert doc.qa_report.broken_images_replaced == 2
+    assert "files/sweater.jpg?crop=center&amp;height=768&amp;v=123&amp;width=768" in doc.compiled_html
+    assert "fake.jpg" not in doc.compiled_html
+    assert "hallucinated.jpg" not in doc.compiled_html
+
+
+def test_standalone_export_compresses_large_local_upload_into_data_uri(tmp_path, monkeypatch) -> None:
+    import random
+
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "uploads_dir", str(tmp_path))
+    # Build a >300KB noisy PNG exceeding the 250KB fast-path threshold
+    rng = random.Random(42)
+    raw_pixels = bytes(rng.randrange(0, 256) for _ in range(420 * 420 * 3))
+    big_img = Image.frombytes("RGB", (420, 420), raw_pixels)
+    upload_path = tmp_path / "upload_large_photo.png"
+    big_img.save(upload_path, format="PNG")
+    assert upload_path.stat().st_size > 250 * 1024
+
+    ds = _sample_design_system(dark=False)
+    ds.assets.append(
+        BrandAsset(
+            asset_id="upload_big",
+            role="hero",
+            url="/api/assets/upload_large_photo.png",
+            alt_text="Uploaded hero photo",
+            source="uploaded_image",
+        )
+    )
+    doc = compile_email_document(
+        EmailEnvelope(subject_line="Large Upload Export"),
+        [
+            EmailBlock(
+                block_id="hero-upload",
+                block_type="hero",
+                label="Hero",
+                html_fragment=(
+                    '<table role="presentation" width="100%"><tr><td>'
+                    '<img src="/api/assets/upload_large_photo.png" alt="Hero" />'
+                    "</td></tr></table>"
+                ),
+            )
+        ],
+        ds,
+        standalone_export=True,
+    )
+    assert doc.qa_report.broken_images_replaced == 0
+    assert "data:image/jpeg;base64," in doc.compiled_html
+    assert "/api/assets/upload_large_photo.png" not in doc.compiled_html

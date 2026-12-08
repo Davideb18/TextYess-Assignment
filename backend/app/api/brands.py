@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 from urllib.parse import urlparse
@@ -128,23 +129,32 @@ async def extract_brand_stream(
             synth_task = asyncio.create_task(
                 synthesize_design_system(harvest, parsed_docs, on_status=_push_status)
             )
-            while not synth_task.done():
-                try:
-                    live_msg = await asyncio.wait_for(status_queue.get(), timeout=0.5)
-                    if live_msg:
-                        yield format_sse(
-                            "stage",
-                            {
-                                "step": "synthesize_retry",
-                                "progress": 72,
-                                "ceiling": 91,
-                                "label": live_msg,
-                            },
-                        )
-                except TimeoutError:
-                    continue
+            try:
+                while not synth_task.done():
+                    if await request.is_disconnected():
+                        synth_task.cancel()
+                        return
+                    try:
+                        live_msg = await asyncio.wait_for(status_queue.get(), timeout=0.5)
+                        if live_msg:
+                            yield format_sse(
+                                "stage",
+                                {
+                                    "step": "synthesize_retry",
+                                    "progress": 72,
+                                    "ceiling": 91,
+                                    "label": live_msg,
+                                },
+                            )
+                    except TimeoutError:
+                        continue
 
-            ds, usage = await synth_task
+                ds, usage = await synth_task
+            finally:
+                if not synth_task.done():
+                    synth_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await synth_task
 
             yield format_sse(
                 "stage",

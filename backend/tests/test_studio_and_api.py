@@ -601,3 +601,69 @@ async def test_historical_base_version_patch_branches_into_v3_without_overwritin
     # Offer block in v3 came from v1 (20%), not v2 (50%), while hero has the new v3 edit
     assert "V1 Offer 20%" in branched_v3.compiled_html
     assert "V3 Hero branched from V1" in branched_v3.compiled_html
+
+
+async def test_patch_failover_on_malformed_json_does_not_skip_or_block_existing_sections(tmp_path) -> None:
+    db = Database(str(tmp_path / "patch_failover.db"))
+    brand = _seed_brand(db)
+    sess = db.create_session(brand.brand_id)
+    from app.schemas.email_document import EmailBlock, EmailEnvelope
+    from app.services.email_compiler import compile_email_document
+
+    v1 = compile_email_document(
+        EmailEnvelope(subject_line="Original"),
+        [
+            EmailBlock(block_id="header-1", block_type="header", label="Header", html_fragment="<table><tr><td>Header</td></tr></table>"),
+            EmailBlock(block_id="hero-1", block_type="hero", label="Hero", html_fragment="<table><tr><td>Hero 20%</td></tr></table>"),
+            EmailBlock(block_id="footer-1", block_type="footer", label="Footer", html_fragment="<table><tr><td>Footer</td></tr></table>"),
+        ],
+        brand,
+        version=1,
+    )
+    db.save_email_version(sess.session_id, v1)
+
+    prompts_seen: list[str] = []
+
+    class _PatchFailoverClient:
+        async def stream_chat_completion(self, *, model: str, messages, **kwargs):
+            prompts_seen.append(str(messages[-1]["content"]))
+            if len(prompts_seen) == 1:
+                # Attempt 1 emits malformed JSON and closes without [DONE] (no stream_errors)
+                yield OpenRouterStreamEvent(kind="text", text="{not valid json")
+                return
+            ndjson = "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "op": "upsert_block",
+                            "block_id": "hero-1",
+                            "block_type": "hero",
+                            "label": "Hero",
+                            "html_fragment": "<table><tr><td>Hero 35%</td></tr></table>",
+                        }
+                    ),
+                    json.dumps({"op": "assistant_message", "text": "Updated hero to 35% on fallback."}),
+                ]
+            )
+            yield OpenRouterStreamEvent(kind="text", text=ndjson)
+            yield OpenRouterStreamEvent(
+                kind="usage",
+                model=model,
+                usage={"prompt_tokens": 400, "completion_tokens": 110, "total_tokens": 510, "cost": 0.0003},
+            )
+            yield OpenRouterStreamEvent(kind="done")
+
+    events = [
+        ev
+        async for ev in stream_studio_turn(
+            db=db,
+            session_id=sess.session_id,
+            user_message="Update hero to 35%",
+            client=_PatchFailoverClient(),  # type: ignore[arg-type]
+        )
+    ]
+    assert len(prompts_seen) == 2
+    assert "MID-STREAM RESUME" not in prompts_seen[1]
+    assert events[-1][0] == "turn.completed"
+    v2 = db.get_email_version(sess.session_id, 2)
+    assert v2 is not None and "Hero 35%" in v2.compiled_html

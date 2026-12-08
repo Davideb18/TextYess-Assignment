@@ -22,7 +22,7 @@ Open `http://127.0.0.1:8000`. The script installs Python dependencies via `uv`, 
 
 ### Useful commands
 ```bash
-make test       # Backend pytest suite (33 tests incl. cross-provider failover, mid-stream resume, logo contrast guard & Chromium 600px/375px render QA) + frontend tsc & Vite build
+make test       # Backend pytest suite (38 tests incl. cross-provider failover, language-drift guard, mid-stream resume, logo contrast guard, CDN asset snapping & Chromium 600px/375px render QA) + frontend tsc & Vite build
 make lint       # Ruff static checks across backend/app and backend/tests
 make dev        # Hot-reload FastAPI (8000) + Vite dev server (5173)
 make showcase   # Run live end-to-end showcase on Velasca (+ conflict PDF) and Nothing and update docs/assets/
@@ -137,7 +137,7 @@ Real email clients—especially Outlook on Windows (which renders HTML with Micr
 - `600px` presentation `<table>` layout wrapped in Outlook `<!--[if mso]>` ghost tables, plus `@media (max-width: 620px)` rules so `.stack-col` two-column rows stack cleanly at `375px` mobile width.
 - Hidden preheader padding (`&zwnj;&nbsp;`) and `<meta name="color-scheme">` matching light or dark themes.
 - Fast CSS inlining via `css-inline` (`load_remote_stylesheets=False`, keeping `@media` queries intact).
-- Deterministic safety guards: strips `<script>`, `<iframe>`, `on*` attributes, and `javascript:` links; replaces any unverified image URL with a clean branded text card; adds a contrasting pill behind dark transparent PNG/SVG logos on dark headers (and white transparent logos on light headers); ensures same-background ghost CTA buttons keep a visible `1.5px` border; and flags Gmail `>102KB` clip risk.
+- Deterministic safety guards: strips `<script>`, `<iframe>`, `on*` attributes, and `javascript:` links; snaps CDN resize query variants (`?width=...`) back to exact verified asset URLs while replacing unverified image URLs with a clean branded text card; adds a contrasting pill behind dark transparent PNG/SVG logos on dark headers (and white transparent logos on light headers); ensures same-background ghost CTA buttons keep a visible `1.5px` border; and flags Gmail `>102KB` clip risk.
 
 ---
 

@@ -1128,11 +1128,12 @@ export function DesignSystemView({
                 max={50}
                 value={draft.button_style.border_radius_px}
                 onChange={(e) => {
+                  const clamped = Math.max(0, Math.min(50, Math.round(Number(e.target.value) || 0)));
                   setDraft((p) => ({
                     ...p,
                     button_style: {
                       ...p.button_style,
-                      border_radius_px: Number(e.target.value) || 0,
+                      border_radius_px: clamped,
                       source: "user_override",
                     },
                   }));

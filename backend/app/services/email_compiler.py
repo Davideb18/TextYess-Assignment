@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import base64
 import html as html_lib
+import io
 import mimetypes
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import css_inline
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+from PIL import Image
 
 from app.config import settings
 from app.schemas.design_system import BrandAsset, DesignSystem
@@ -40,14 +43,43 @@ def _parse_css_color(raw: str) -> str | None:
     return None
 
 
-def _build_asset_lookup(ds: DesignSystem) -> dict[str, BrandAsset]:
-    lookup: dict[str, BrandAsset] = {}
+_IMAGE_PATH_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".svg")
+
+
+def _canonical_asset_path_key(url: str) -> tuple[str, str, str] | None:
+    cleaned = html_lib.unescape(url or "").strip()
+    if not cleaned:
+        return None
+    parts = urlsplit(cleaned)
+    clean_path = parts.path.rstrip("/")
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc or not clean_path:
+        return None
+    if not clean_path.lower().endswith(_IMAGE_PATH_EXTS):
+        return None
+    return (parts.scheme.lower(), parts.netloc.lower(), clean_path)
+
+
+def _build_asset_lookup(
+    ds: DesignSystem,
+) -> tuple[dict[str, BrandAsset], dict[tuple[str, str, str], BrandAsset]]:
+    exact: dict[str, BrandAsset] = {}
+    by_path: dict[tuple[str, str, str], BrandAsset | None] = {}
     for asset in ds.assets:
-        url = asset.url.strip()
-        if url:
-            lookup[url] = asset
-            lookup[url.rstrip("/")] = asset
-    return lookup
+        url = html_lib.unescape(asset.url or "").strip()
+        if not url:
+            continue
+        exact[url] = asset
+        exact[url.rstrip("/")] = asset
+        pkey = _canonical_asset_path_key(url)
+        if pkey is not None:
+            if pkey not in by_path:
+                by_path[pkey] = asset
+            elif by_path[pkey] is not None and by_path[pkey].url != asset.url:
+                # Multiple distinct assets share the same path (e.g. /img.php?id=1 vs ?id=2):
+                # require exact query-string match to avoid cross-swapping images.
+                by_path[pkey] = None
+    unique_by_path = {k: v for k, v in by_path.items() if v is not None}
+    return exact, unique_by_path
 
 
 def _resolve_effective_bg_hex(el: Tag, fallback_bg: str, *, include_self: bool = True) -> str:
@@ -111,17 +143,50 @@ def _inline_local_upload_as_data_uri(url: str) -> str | None:
     if not url.startswith("/api/assets/"):
         return None
     filename = url.removeprefix("/api/assets/").strip("/")
-    if "/" in filename or ".." in filename:
+    if "/" in filename or "\\" in filename or ".." in filename:
         return None
-    file_path = Path(settings.uploads_dir) / filename
-    if not file_path.is_file():
+    uploads_root = Path(settings.uploads_dir).resolve()
+    try:
+        file_path = (uploads_root / filename).resolve()
+    except (OSError, ValueError):
+        return None
+    if not file_path.is_relative_to(uploads_root) or not file_path.is_file():
         return None
     data = file_path.read_bytes()
-    if len(data) > 250 * 1024:
+    if len(data) <= 250 * 1024:
+        mime, _ = mimetypes.guess_type(str(file_path))
+        mime = mime or "image/png"
+        return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+    # Downscale large uploaded photos so standalone .html exports and headless render QA never break
+    try:
+        with Image.open(io.BytesIO(data)) as opened:
+            has_alpha = opened.mode in ("RGBA", "LA") or (
+                opened.mode == "P" and "transparency" in opened.info
+            )
+            if has_alpha:
+                rgba = opened.convert("RGBA")
+                rgba.thumbnail((640, 960), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgba.save(buf, format="PNG", optimize=True)
+                if buf.tell() <= 350 * 1024:
+                    return f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+                # Flatten large transparent photo onto white JPEG if PNG still exceeds email-safe inline budget
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgb = bg
+            else:
+                rgb = opened.convert("RGB")
+                rgb.thumbnail((640, 960), Image.Resampling.LANCZOS)
+
+            for quality in (78, 62, 48):
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+                if buf.tell() <= 250 * 1024 or quality == 48:
+                    return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+    except Exception:
         return None
-    mime, _ = mimetypes.guess_type(str(file_path))
-    mime = mime or "image/png"
-    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+    return None
 
 
 def _make_typographic_fallback_card(soup: BeautifulSoup, alt_text: str, ds: DesignSystem) -> Tag:
@@ -169,7 +234,7 @@ def sanitize_and_harden_block(
     broken_replaced = 0
     min_contrast: float | None = None
     seen_low_contrast: set[tuple[str, str]] = set()
-    verified_lookup = _build_asset_lookup(ds)
+    verified_exact, verified_by_path = _build_asset_lookup(ds)
     default_link_fg = (
         ds.palette.primary.hex
         if contrast_ratio(ds.palette.primary.hex, ds.palette.background.hex) >= 4.5
@@ -243,10 +308,15 @@ def sanitize_and_harden_block(
 
         # Verify every <img> against the brand's real asset catalog
         if el.name == "img":
-            src = str(el.get("src", "")).strip()
+            raw_src = str(el.get("src", "")).strip()
+            src = html_lib.unescape(raw_src).strip()
             alt = str(el.get("alt", "")).strip()
             is_data = src.startswith("data:image/")
-            matched_asset = verified_lookup.get(src) or verified_lookup.get(src.rstrip("/"))
+            matched_asset = verified_exact.get(src) or verified_exact.get(src.rstrip("/"))
+            if matched_asset is None and not is_data:
+                pkey = _canonical_asset_path_key(src)
+                if pkey is not None:
+                    matched_asset = verified_by_path.get(pkey)
             is_verified = (matched_asset is not None) or is_data
 
             if not is_verified:
@@ -265,6 +335,12 @@ def sanitize_and_harden_block(
                 fallback_card = _make_typographic_fallback_card(soup, alt, ds)
                 el.replace_with(fallback_card)
                 continue
+
+            if matched_asset is not None:
+                # Snap any CDN query-param variation or entity-escaped URL back to the exact verified URL.
+                canonical_url = html_lib.unescape(matched_asset.url).strip()
+                el["src"] = canonical_url
+                src = canonical_url
 
             if standalone_export and src.startswith("/api/assets/"):
                 inlined = _inline_local_upload_as_data_uri(src)

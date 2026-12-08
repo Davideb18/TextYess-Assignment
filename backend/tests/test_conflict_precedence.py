@@ -2,15 +2,27 @@ import json
 
 import pytest
 
-from app.schemas.design_system import DesignSystemDraft, SourceConflict
+from app.schemas.design_system import (
+    ButtonStyleSpec,
+    ColorToken,
+    DesignSystemDraft,
+    LayoutStyleSpec,
+    PaletteSpec,
+    SourceConflict,
+    TypographySpec,
+    VoiceProfile,
+)
 from app.services.brand_analyzer import (
     build_compact_json_schema,
+    detect_language_drift,
+    detect_storefront_language_mismatch,
     enforce_conflict_precedence,
     extract_json_object,
 )
 from app.services.color_math import contrast_ratio, pick_readable_text_color
 from app.services.cost_tracker import usage_from_openrouter
-from app.services.documents import parse_uploaded_file
+from app.services.documents import ParsedDocument, parse_uploaded_file
+from app.services.harvester import WebsiteHarvestResult
 from app.services.openrouter_client import _apply_prompt_cache_control, build_task_cascade
 
 
@@ -118,3 +130,116 @@ def test_openrouter_cache_control_and_cross_provider_cascades() -> None:
     setup_models = [m for m, _ in build_task_cascade("setup", "google/gemini-3.5-flash-lite")]
     providers = {m.split("/")[0] for m in setup_models}
     assert {"google", "anthropic", "openai"}.issubset(providers)
+
+
+def _minimal_draft(
+    lang: str,
+    summary: str,
+    persona: str,
+    prompts: list[str],
+    forbidden: list[str],
+) -> DesignSystemDraft:
+    c = ColorToken(hex="#111111")
+    return DesignSystemDraft(
+        brand_name="Sample",
+        brand_summary=summary,
+        palette=PaletteSpec(
+            background=ColorToken(hex="#FFFFFF"),
+            surface=ColorToken(hex="#F5F5F5"),
+            primary=c,
+            secondary=c,
+            accent=c,
+            text_primary=c,
+            text_muted=c,
+            cta_background=c,
+            cta_text=ColorToken(hex="#FFFFFF"),
+            border=ColorToken(hex="#DDDDDD"),
+        ),
+        typography=TypographySpec(heading_font="Georgia", body_font="Arial"),
+        button_style=ButtonStyleSpec(),
+        layout=LayoutStyleSpec(visual_style_summary=persona),
+        voice=VoiceProfile(
+            primary_language=lang,
+            persona_summary=persona,
+            forbidden_patterns=forbidden,
+        ),
+        suggested_prompts=prompts,
+    )
+
+
+def test_detect_language_drift_catches_mid_json_switch_and_allows_clean_profiles() -> None:
+    drifted = _minimal_draft(
+        lang="en",
+        summary="Ethically crafted basics made from Egyptian cotton for everyday comfort.",
+        persona="Sostenible, transparente, sofisticado pero accesible para todos nuestros clientes.",
+        prompts=["Crea un correo para anunciar los esenciales de nuestra colección."],
+        forbidden=["¡¡¡COMPRA YA!!!", "Oferta sin límites"],
+    )
+    drift = detect_language_drift(drifted)
+    assert drift is not None and "'es'" in drift
+
+    clean_en = _minimal_draft(
+        lang="en",
+        summary="Ethically crafted basics made from Egyptian cotton for everyday comfort.",
+        persona="Warm, understated, and transparent with a focus on lasting quality without hype.",
+        prompts=["Launch our autumn essentials collection for returning members."],
+        forbidden=["BUY NOW!!!", "Limited time flash sale"],
+    )
+    assert detect_language_drift(clean_en) is None
+
+    clean_it = _minimal_draft(
+        lang="it",
+        summary="Calzature artigianali italiane fatte a mano senza intermediari.",
+        persona="Tono caldo e sobrio che valorizza la qualità della tradizione italiana senza urgenza.",
+        prompts=["Presenta la nostra nuova collezione autunnale per i clienti abituali."],
+        forbidden=["SCONTO PAZZO!!!", "Non perdere mai questa occasione"],
+    )
+    assert detect_language_drift(clean_it) is None
+
+
+def test_detect_storefront_language_mismatch_guards_wrong_lang_without_false_positives() -> None:
+    en_harvest = WebsiteHarvestResult(
+        url="https://kotn.com",
+        final_url="https://kotn.com/",
+        scrape_method="playwright",
+        telemetry={
+            "lang": "en",
+            "title": "Kotn: Premium quality basics crafted from Egyptian cotton for everyday comfort.",
+            "meta_description": "Discover our collection made with authentic fabrics and transparent sourcing.",
+            "headings": [{"text": "Shop our autumn essentials for the season"}],
+            "paragraphs": [],
+        },
+    )
+    wrong_it_draft = _minimal_draft(
+        lang="it",
+        summary="Capi essenziali in cotone egiziano.",
+        persona="Tono sobrio e trasparente.",
+        prompts=["Scopri la nostra collezione."],
+        forbidden=["COMPRA ORA!!!"],
+    )
+    mismatch = detect_storefront_language_mismatch(wrong_it_draft, en_harvest, [])
+    assert mismatch is not None and "'en'" in mismatch
+
+    # Uploaded brand PDF may legitimately override website language (no false positive)
+    pdf_doc = ParsedDocument(
+        filename="brand.pdf",
+        doc_type="brand_guideline_pdf",
+        mime_type="application/pdf",
+        size_bytes=100,
+    )
+    assert detect_storefront_language_mismatch(wrong_it_draft, en_harvest, [pdf_doc]) is None
+
+    # Misconfigured <html lang="en"> on an actually Italian storefront must NOT trigger false positive
+    misconfigured_it_harvest = WebsiteHarvestResult(
+        url="https://bottega.example",
+        final_url="https://bottega.example/",
+        scrape_method="playwright",
+        telemetry={
+            "lang": "en",
+            "title": "Scarpe artigianali della tradizione italiana senza intermediari",
+            "meta_description": "Scopri le nostre calzature fatte a mano nella nostra bottega con cura.",
+            "headings": [{"text": "I nostri modelli della nuova stagione per chi cerca qualità"}],
+            "paragraphs": [],
+        },
+    )
+    assert detect_storefront_language_mismatch(wrong_it_draft, misconfigured_it_harvest, []) is None

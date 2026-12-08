@@ -107,14 +107,71 @@ export function EmailPreviewPane({
   const [showQaDetails, setShowQaDetails] = useState(false);
   const [showVerifyShot, setShowVerifyShot] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const reasoningContainerRef = useRef<HTMLDivElement | null>(null);
   const iframeInitializedRef = useRef(false);
+  const compiledHtmlRef = useRef(compiledHtml);
+  compiledHtmlRef.current = compiledHtml;
   const inspectModeRef = useRef(inspectMode);
   inspectModeRef.current = inspectMode;
+
+  const iframeClickHandlerRef = useRef<(ev: Event) => void>(() => {});
+  iframeClickHandlerRef.current = (ev: Event) => {
+    const mouseEv = ev as MouseEvent;
+    // NOTE: Do NOT use `ev.target instanceof Element` across an iframe boundary —
+    // `Element` here belongs to the parent window realm and evaluates to false!
+    const rawNode = ev.target as Node | null;
+    const el: Element | null =
+      rawNode?.nodeType === 1
+        ? (rawNode as Element)
+        : rawNode?.parentElement ||
+          (rawNode?.parentNode && rawNode.parentNode.nodeType === 1
+            ? (rawNode.parentNode as Element)
+            : null);
+    const anchor = el?.closest?.("a") as HTMLAnchorElement | null;
+    const rawHref = (anchor?.getAttribute("href") || "").trim();
+    const cell = el?.closest?.("[data-block-id]") as HTMLElement | null;
+    const blockId = cell?.getAttribute("data-block-id") || "";
+
+    // Placeholder hash anchors (e.g. #unsubscribe) should never pop open a duplicate SPA tab
+    if (anchor && rawHref.startsWith("#")) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (blockId) {
+        setSelection({ kind: "block", blockId });
+      }
+      return;
+    }
+
+    // In Test Links mode (inspectMode=false) or Cmd/Ctrl+click, let real links open in a new tab
+    if (anchor && anchor.href && (!inspectModeRef.current || mouseEv.metaKey || mouseEv.ctrlKey)) {
+      if (blockId) {
+        setSelection({ kind: "block", blockId });
+      }
+      return;
+    }
+
+    if (blockId) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setSelection({ kind: "block", blockId });
+    }
+  };
+  const stableIframeClickListenerRef = useRef<EventListener>((ev: Event) => {
+    iframeClickHandlerRef.current(ev);
+  });
 
   useEffect(() => {
     iframeInitializedRef.current = false;
     setSelection(null);
   }, [sessionId, brand.brand_id]);
+
+  useEffect(() => {
+    if (selection?.kind === "block") {
+      requestAnimationFrame(() => {
+        reasoningContainerRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    }
+  }, [selection]);
 
   const syncIframeHeight = (doc: Document) => {
     const iframe = iframeRef.current;
@@ -132,52 +189,10 @@ export function EmailPreviewPane({
     }
     targetDoc.body?.classList.toggle("inspect-mode", inspectModeRef.current);
 
-    // Track binding on documentElement (which doc.open() resets automatically),
-    // so every freshly written iframe document always gets a working click listener.
-    const rootEl = targetDoc.documentElement;
-    if (rootEl && rootEl.dataset.clickBound !== "1") {
-      rootEl.dataset.clickBound = "1";
-      targetDoc.addEventListener(
-        "click",
-        (ev) => {
-          // NOTE: Do NOT use `ev.target instanceof Element` across an iframe boundary —
-          // `Element` here belongs to the parent window realm and evaluates to false!
-          const rawNode = ev.target as Node | null;
-          const el: Element | null =
-            rawNode?.nodeType === 1
-              ? (rawNode as Element)
-              : rawNode?.parentElement || null;
-          const anchor = el?.closest?.("a") as HTMLAnchorElement | null;
-          const rawHref = (anchor?.getAttribute("href") || "").trim();
-          const cell = el?.closest?.("[data-block-id]") as HTMLElement | null;
-
-          // Placeholder hash anchors (e.g. #unsubscribe) should never pop open a duplicate SPA tab
-          if (anchor && rawHref.startsWith("#")) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            if (cell?.dataset.blockId) {
-              setSelection({ kind: "block", blockId: cell.dataset.blockId });
-            }
-            return;
-          }
-
-          // In Test Links mode (inspectMode=false) or Cmd/Ctrl+click, let real links open in a new tab
-          if (anchor && anchor.href && (!inspectModeRef.current || ev.metaKey || ev.ctrlKey)) {
-            if (cell?.dataset.blockId) {
-              setSelection({ kind: "block", blockId: cell.dataset.blockId });
-            }
-            return;
-          }
-
-          if (cell?.dataset.blockId) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            setSelection({ kind: "block", blockId: cell.dataset.blockId });
-          }
-        },
-        true
-      );
-    }
+    // Always re-attach using a single stable listener ref (idempotent; immune to doc.open/about:blank resets)
+    const listener = stableIframeClickListenerRef.current;
+    targetDoc.removeEventListener("click", listener, true);
+    targetDoc.addEventListener("click", listener, true);
   };
 
   // Incrementally patch iframe DOM per [data-block-id] so streaming & edits NEVER flash white
@@ -319,7 +334,7 @@ export function EmailPreviewPane({
   };
 
   return (
-    <div className="flex h-full flex-col bg-slate-100/70">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-slate-100/70">
       {/* Top Preview Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2.5">
         <div className="flex items-center gap-1.5">
@@ -671,7 +686,14 @@ export function EmailPreviewPane({
                 sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
                 onLoad={() => {
                   const doc = iframeRef.current?.contentDocument;
-                  if (doc && doc.querySelector("table.email-container")) {
+                  if (!doc) return;
+                  if (!doc.querySelector("table.email-container") && compiledHtmlRef.current) {
+                    doc.open();
+                    doc.write(compiledHtmlRef.current);
+                    doc.close();
+                    iframeInitializedRef.current = true;
+                  }
+                  if (doc.querySelector("table.email-container")) {
                     bindOverlayAndListeners(doc);
                     syncIframeHeight(doc);
                   }
@@ -686,13 +708,18 @@ export function EmailPreviewPane({
 
       {/* Selected Section Reasoning Drawer */}
       {selection?.kind === "block" && (
-        <ReasoningCard
-          selection={selection}
-          envelope={envelope}
-          blocks={blocks}
-          onEditInChat={onEditInChat}
-          onClose={() => setSelection(null)}
-        />
+        <div
+          ref={reasoningContainerRef}
+          className="max-h-[45%] shrink-0 overflow-y-auto"
+        >
+          <ReasoningCard
+            selection={selection}
+            envelope={envelope}
+            blocks={blocks}
+            onEditInChat={onEditInChat}
+            onClose={() => setSelection(null)}
+          />
+        </div>
       )}
 
       {/* Compact Deterministic QA Footer Bar */}

@@ -126,7 +126,10 @@ export function StudioScreen({
   const [liveThought, setLiveThought] = useState("");
   const [liveStatus, setLiveStatus] = useState("");
   const [liveCompletedSteps, setLiveCompletedSteps] = useState<string[]>([]);
-  const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
+  const [lastFailedTurn, setLastFailedTurn] = useState<{
+    text: string;
+    targets: Array<{ blockId: string; label: string }>;
+  } | null>(null);
   const [activeBlock, setActiveBlock] = useState<{ blockId: string; label: string } | null>(null);
   const [recentlyUpdatedBlockIds, setRecentlyUpdatedBlockIds] = useState<string[]>([]);
   const [envelopePulsing, setEnvelopePulsing] = useState(false);
@@ -175,7 +178,7 @@ export function StudioScreen({
     setChatTargets([]);
     setError(null);
     setVerifyError(null);
-    setLastFailedPrompt(null);
+    setLastFailedTurn(null);
     setLiveConflictNotes([]);
     (async () => {
       const state = await getSessionState(sessionId);
@@ -235,11 +238,14 @@ export function StudioScreen({
     setVerification(null);
   };
 
-  const handleSend = async (textOverride?: string) => {
+  const handleSend = async (
+    textOverride?: string,
+    targetsOverride?: Array<{ blockId: string; label: string }>
+  ) => {
     const content = (textOverride ?? prompt).trim();
     if (!content || !sessionId || isStreaming) return;
 
-    const activeTargets = textOverride ? [] : chatTargets;
+    const activeTargets = targetsOverride ?? (textOverride ? [] : chatTargets);
     const displayContent =
       activeTargets.length > 0
         ? `[Only ${activeTargets.map((t) => t.label).join(" + ")}] ${content}`
@@ -248,7 +254,7 @@ export function StudioScreen({
     setPrompt("");
     setChatTargets([]);
     setError(null);
-    setLastFailedPrompt(null);
+    setLastFailedTurn(null);
     setLiveCompletedSteps([]);
     setIsStreaming(true);
     setLiveThought("");
@@ -365,7 +371,7 @@ export function StudioScreen({
             listBrandSessions(brand.brand_id).then(setSessions).catch(() => {});
           } else if (eventName === "error") {
             setError(String(data.message || "Streaming error occurred."));
-            setLastFailedPrompt(content);
+            setLastFailedTurn({ text: content, targets: activeTargets });
           }
         },
         controller.signal,
@@ -373,9 +379,31 @@ export function StudioScreen({
         selectedVersion
       );
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
+      if ((err as Error).name === "AbortError") {
+        // Restore persisted SQLite state so partially streamed blocks never drift from saved versions
+        try {
+          const restored = await getSessionState(sessionId, selectedVersion ?? undefined);
+          setMessages(restored.messages);
+          setVersions(restored.versions);
+          if (restored.current_document) {
+            setEnvelope(restored.current_document.envelope);
+            setBlocks(restored.current_document.blocks);
+            setCompiledHtml(restored.current_document.compiled_html);
+            setQaReport(restored.current_document.qa_report);
+            setSelectedVersion(restored.current_document.version);
+          } else {
+            setEnvelope(null);
+            setBlocks([]);
+            setCompiledHtml("");
+            setQaReport(null);
+            setSelectedVersion(null);
+          }
+        } catch {
+          // keep current view if reload fails
+        }
+      } else {
         setError((err as Error).message || "Connection lost while streaming.");
-        setLastFailedPrompt(content);
+        setLastFailedTurn({ text: content, targets: activeTargets });
       }
     } finally {
       setIsStreaming(false);
@@ -603,10 +631,10 @@ export function StudioScreen({
           {error && (
             <div className="flex items-start justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
               <span>{error}</span>
-              {lastFailedPrompt && (
+              {lastFailedTurn && (
                 <button
                   type="button"
-                  onClick={() => handleSend(lastFailedPrompt)}
+                  onClick={() => handleSend(lastFailedTurn.text, lastFailedTurn.targets)}
                   className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
                 >
                   <RotateCcw className="h-3 w-3" />
@@ -719,7 +747,7 @@ export function StudioScreen({
       </div>
 
       {/* RIGHT PANE: Live Preview & Per-Block Reasoning */}
-      <div className="h-1/2 w-full lg:h-full lg:w-[58%]">
+      <div className="h-1/2 min-h-0 w-full lg:h-full lg:w-[58%]">
         {sessionId && (
           <EmailPreviewPane
             sessionId={sessionId}
