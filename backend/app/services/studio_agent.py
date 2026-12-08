@@ -1,4 +1,4 @@
-"""Streaming Studio Agent harness: block-by-block creation, surgical edits, reasoning, and learning loop."""
+"""Streaming Studio Agent harness: task-routed OpenRouter creation, surgical edits, reasoning, and learning loop."""
 
 from __future__ import annotations
 
@@ -9,8 +9,6 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any, Literal
-
-from google import genai
 
 from app.config import settings
 from app.db import Database
@@ -23,18 +21,18 @@ from app.schemas.email_document import (
     EmailEnvelope,
     TurnTrace,
 )
-from app.services.cost_tracker import TokenUsage, usage_from_sdk
+from app.services.cost_tracker import TokenUsage, usage_from_openrouter
 from app.services.email_compiler import compile_email_document
-from app.services.gemini_client import (
-    build_model_cascade,
-    create_fast_genai_client,
+from app.services.openrouter_client import (
+    OpenRouterClient,
+    build_task_cascade,
     is_transient_demand_error,
 )
 from app.services.stream_protocol import IncrementalOpParser
 
 
 def build_brand_system_instruction(ds: DesignSystem) -> str:
-    """Build compact, prefix-cache-friendly system instruction for a brand."""
+    """Build compact, prompt-cache-friendly system instruction for a brand."""
     compact_brand = {
         "brand_name": ds.brand_name,
         "website_url": ds.website_url,
@@ -197,20 +195,6 @@ def _build_turn_prompt(
     )
 
 
-def _extract_thought_delta_text(delta: Any) -> str:
-    content = getattr(delta, "content", None)
-    if content is None and isinstance(delta, dict):
-        content = delta.get("content")
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    text = getattr(content, "text", None)
-    if text is None and isinstance(content, dict):
-        text = content.get("text")
-    return str(text or "")
-
-
 def _apply_upsert_block(
     blocks: list[EmailBlock],
     op: dict[str, Any],
@@ -275,7 +259,7 @@ def _apply_upsert_block(
 
 
 def _build_fallback_footer_block(ds: DesignSystem) -> EmailBlock:
-    """Deterministic on-brand footer appended only if a mid-stream 503 dropped before footer arrived."""
+    """Deterministic on-brand footer appended only if a mid-stream drop ended before footer arrived."""
     lang = (ds.voice.primary_language or "en").lower()
     unsub_label = (
         "Disiscriviti" if lang == "it" else "Se désinscrire" if lang == "fr" else "Abmelden" if lang == "de" else "Unsubscribe"
@@ -300,7 +284,7 @@ def _build_fallback_footer_block(ds: DesignSystem) -> EmailBlock:
         ),
         reasoning=BlockReasoning(
             why_visual=f"Applied {ds.palette.surface.hex} surface and {ds.palette.border.hex} divider for clean footer separation.",
-            why_copy=f"Deterministic compliance footer in '{lang}' appended after a mid-stream API drop so the email remains send-ready.",
+            why_copy=f"Deterministic compliance footer in '{lang}' appended after a mid-stream drop so the email remains send-ready.",
             tokens_used=[f"palette.surface ({ds.palette.surface.hex})", f"palette.text_muted ({ds.palette.text_muted.hex})"],
             brand_citations=["email_deliverability.unsubscribe_footer"],
         ),
@@ -315,7 +299,7 @@ async def stream_studio_turn(
     model_override: str | None = None,
     target_block_id: str | None = None,
     target_block_ids: list[str] | None = None,
-    client: genai.Client | None = None,
+    client: OpenRouterClient | None = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Stream a single Studio conversation turn as typed (event_name, payload) tuples."""
     start_ts = time.perf_counter()
@@ -337,11 +321,15 @@ async def stream_studio_turn(
     history = db.list_messages(session_id)
     current_doc = db.get_email_version(session_id)
     mode: Literal["create", "patch"] = "create" if current_doc is None else "patch"
-    active_model = (
-        settings.gemini_studio_model
-        if not model_override or model_override == "auto"
-        else model_override
+    is_auto = not model_override or model_override == "auto"
+
+    # Task-specialized default model routing:
+    # - `create`: Claude Sonnet 5.5 (editorial craft + clean email-safe HTML structure)
+    # - `patch`:  Claude Haiku 5.5 (2-4s surgical diffs, 20x cheaper)
+    default_model = (
+        settings.openrouter_create_model if mode == "create" else settings.openrouter_patch_model
     )
+    active_model = default_model if is_auto else str(model_override)
 
     # Persist user turn immediately
     user_msg = db.add_message(session_id, "user", user_message)
@@ -361,15 +349,14 @@ async def stream_studio_turn(
         },
     )
 
-    key = settings.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
+    key = settings.openrouter_api_key or os.environ.get("OPENROUTER_API_KEY", "")
     if client is None and not key:
         yield (
             "error",
-            {"message": "GEMINI_API_KEY is not configured. Set it in .env and restart."},
+            {"message": "OPENROUTER_API_KEY is not configured. Set it in .env and restart."},
         )
         return
-    ai = client or create_fast_genai_client(api_key=key, timeout_ms=45_000)
-    is_auto = not model_override or model_override == "auto"
+    ai = client or OpenRouterClient(api_key=key)
 
     system_instruction = build_brand_system_instruction(ds)
     turn_prompt = _build_turn_prompt(
@@ -400,244 +387,180 @@ async def stream_studio_turn(
     stream_errors: list[str] = []
     saw_completed = False
     total_usage = TokenUsage(model=active_model)
-    last_interaction_id: str | None = None
+    last_response_id: str | None = None
     parser = IncrementalOpParser()
 
-    async def _run_stream_call(
-        prompt_text: str, thinking_level: str, call_model: str
-    ) -> AsyncIterator[Any]:
-        """Single-attempt guarded stream call with strict first-event and idle-chunk watchdogs.
-
-        Hidden SDK retries are disabled on the client, so any 503/timeout surfaces
-        immediately (<1s on 503, <=18s on stall) to our failover loop and UI status stream.
-        """
-        first_event_timeout = 18.0 if "flash-lite" in call_model else 24.0
-        idle_chunk_timeout = 22.0
-
-        stream = await asyncio.wait_for(
-            ai.aio.interactions.create(
-                model=call_model,
-                system_instruction=system_instruction,
-                input=prompt_text,
-                stream=True,
-                automatic_continuation=False,
-                generation_config={
-                    "temperature": 0.4 if mode == "create" else 0.25,
-                    "max_output_tokens": 12288 if mode == "create" else 8192,
-                    "thinking_level": thinking_level,
-                    "thinking_summaries": "auto",
-                },
-                store=False,
-            ),
-            timeout=first_event_timeout,
-        )
-
-        it = stream.__aiter__()
-        received_any = False
-        while True:
-            wait_limit = first_event_timeout if not received_any else idle_chunk_timeout
-            try:
-                ev = await asyncio.wait_for(it.__anext__(), timeout=wait_limit)
-            except StopAsyncIteration:
-                return
-            received_any = True
-            yield ev
-
     async def _consume_stream(
-        prompt_text: str, thinking_level: str, call_model: str
+        prompt_text: str, reasoning_effort: str, call_model: str
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        nonlocal working_envelope, working_blocks, assistant_reply, email_mutated, total_usage, last_interaction_id, saw_completed
+        nonlocal working_envelope, working_blocks, assistant_reply, email_mutated, total_usage, last_response_id, saw_completed
 
-        async for event in _run_stream_call(prompt_text, thinking_level, call_model):
-            ev_type = getattr(event, "event_type", None) or (
-                event.get("event_type") if isinstance(event, dict) else None
-            )
+        first_event_timeout = (
+            18.0 if ("haiku" in call_model or "flash-lite" in call_model or "luna" in call_model) else 26.0
+        )
+        messages = [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": prompt_text},
+        ]
 
-            if ev_type in ("error", "interaction.failed", "interaction.cancelled"):
-                err_obj = getattr(event, "error", None) or (
-                    event.get("error") if isinstance(event, dict) else None
-                )
-                err_msg = str(getattr(err_obj, "message", None) or err_obj or f"Stream ended with {ev_type}")
-                stream_errors.append(err_msg)
+        async for event in ai.stream_chat_completion(
+            model=call_model,
+            messages=messages,
+            temperature=0.4 if mode == "create" else 0.25,
+            max_tokens=12288 if mode == "create" else 8192,
+            reasoning_effort=reasoning_effort,
+            first_event_timeout=first_event_timeout,
+            idle_chunk_timeout=22.0,
+        ):
+            if event.kind == "error":
+                stream_errors.append(event.error or "OpenRouter stream error")
                 continue
 
-            if ev_type == "internal.retry":
-                yield (
-                    "agent.status",
-                    {
-                        "status": "retrying",
-                        "message": f"Transient Gemini error, retrying (attempt {event.get('attempt', 1)})...",
-                    },
-                )
+            if event.kind == "reasoning":
+                if event.text:
+                    thought_chunks.append(event.text)
+                    yield ("thought.delta", {"text": event.text})
                 continue
 
-            if ev_type == "step.delta":
-                delta = getattr(event, "delta", None) or (
-                    event.get("delta") if isinstance(event, dict) else None
-                )
-                d_type = getattr(delta, "type", None) or (
-                    delta.get("type") if isinstance(delta, dict) else None
-                )
+            if event.kind == "text":
+                for sig in parser.feed(event.text):
+                    if sig.kind == "block_started":
+                        yield (
+                            "block.started",
+                            {
+                                "block_id": sig.block_id,
+                                "block_type": sig.block_type,
+                                "label": sig.label,
+                                "mode": mode,
+                            },
+                        )
+                    elif sig.kind == "block_html_progress":
+                        yield (
+                            "block.progress",
+                            {
+                                "block_id": sig.block_id,
+                                "label": sig.label,
+                                "chars_received": sig.chars_received,
+                            },
+                        )
+                    elif sig.kind == "parse_error":
+                        parse_errors.append(sig.error or "Invalid JSON")
+                    elif sig.kind == "op_ready" and sig.op is not None:
+                        op = sig.op
+                        op_name = str(op.get("op", "")).strip()
 
-                if d_type == "thought_summary":
-                    t_text = _extract_thought_delta_text(delta)
-                    if t_text:
-                        thought_chunks.append(t_text)
-                        yield ("thought.delta", {"text": t_text})
-
-                elif d_type == "text":
-                    chunk_text = getattr(delta, "text", "") or (
-                        delta.get("text", "") if isinstance(delta, dict) else ""
-                    )
-                    for sig in parser.feed(chunk_text):
-                        if sig.kind == "block_started":
+                        if op_name == "set_envelope":
+                            working_envelope = EmailEnvelope(
+                                subject_line=str(op.get("subject_line") or working_envelope.subject_line),
+                                preheader_text=str(op.get("preheader_text") or ""),
+                                from_name_suggestion=str(
+                                    op.get("from_name_suggestion") or ds.brand_name
+                                ),
+                                reasoning=str(op.get("reasoning") or ""),
+                                design_rules_applied=[
+                                    str(r) for r in (op.get("design_rules_applied") or [])
+                                ],
+                            )
+                            email_mutated = True
+                            ops_applied.append("set_envelope")
+                            doc_snapshot = compile_email_document(
+                                working_envelope, working_blocks, ds, version=next_version
+                            )
                             yield (
-                                "block.started",
+                                "envelope.updated",
                                 {
-                                    "block_id": sig.block_id,
-                                    "block_type": sig.block_type,
-                                    "label": sig.label,
-                                    "mode": mode,
+                                    "envelope": working_envelope.model_dump(),
+                                    "compiled_html": doc_snapshot.compiled_html,
                                 },
                             )
-                        elif sig.kind == "block_html_progress":
+
+                        elif op_name == "upsert_block":
+                            working_blocks, committed_block, action = _apply_upsert_block(
+                                working_blocks, op
+                            )
+                            email_mutated = True
+                            ops_applied.append(f"{action}:{committed_block.block_id}")
+                            doc_snapshot = compile_email_document(
+                                working_envelope, working_blocks, ds, version=next_version
+                            )
                             yield (
-                                "block.progress",
+                                "block.committed",
                                 {
-                                    "block_id": sig.block_id,
-                                    "label": sig.label,
-                                    "chars_received": sig.chars_received,
+                                    "action": action,
+                                    "block": committed_block.model_dump(),
+                                    "blocks": [b.model_dump() for b in working_blocks],
+                                    "compiled_html": doc_snapshot.compiled_html,
+                                    "qa_report": doc_snapshot.qa_report.model_dump(),
                                 },
                             )
-                        elif sig.kind == "parse_error":
-                            parse_errors.append(sig.error or "Invalid JSON")
-                        elif sig.kind == "op_ready" and sig.op is not None:
-                            op = sig.op
-                            op_name = str(op.get("op", "")).strip()
 
-                            if op_name == "set_envelope":
-                                working_envelope = EmailEnvelope(
-                                    subject_line=str(op.get("subject_line") or working_envelope.subject_line),
-                                    preheader_text=str(op.get("preheader_text") or ""),
-                                    from_name_suggestion=str(
-                                        op.get("from_name_suggestion") or ds.brand_name
-                                    ),
-                                    reasoning=str(op.get("reasoning") or ""),
-                                    design_rules_applied=[
-                                        str(r) for r in (op.get("design_rules_applied") or [])
-                                    ],
-                                )
+                        elif op_name == "remove_block":
+                            rem_id = str(op.get("block_id") or "").strip()
+                            before = len(working_blocks)
+                            working_blocks = [b for b in working_blocks if b.block_id != rem_id]
+                            if len(working_blocks) < before:
                                 email_mutated = True
-                                ops_applied.append("set_envelope")
+                                ops_applied.append(f"removed:{rem_id}")
                                 doc_snapshot = compile_email_document(
                                     working_envelope, working_blocks, ds, version=next_version
                                 )
                                 yield (
-                                    "envelope.updated",
+                                    "block.removed",
                                     {
-                                        "envelope": working_envelope.model_dump(),
-                                        "compiled_html": doc_snapshot.compiled_html,
-                                    },
-                                )
-
-                            elif op_name == "upsert_block":
-                                working_blocks, committed_block, action = _apply_upsert_block(
-                                    working_blocks, op
-                                )
-                                email_mutated = True
-                                ops_applied.append(f"{action}:{committed_block.block_id}")
-                                doc_snapshot = compile_email_document(
-                                    working_envelope, working_blocks, ds, version=next_version
-                                )
-                                yield (
-                                    "block.committed",
-                                    {
-                                        "action": action,
-                                        "block": committed_block.model_dump(),
+                                        "block_id": rem_id,
                                         "blocks": [b.model_dump() for b in working_blocks],
                                         "compiled_html": doc_snapshot.compiled_html,
                                         "qa_report": doc_snapshot.qa_report.model_dump(),
                                     },
                                 )
 
-                            elif op_name == "remove_block":
-                                rem_id = str(op.get("block_id") or "").strip()
-                                before = len(working_blocks)
-                                working_blocks = [b for b in working_blocks if b.block_id != rem_id]
-                                if len(working_blocks) < before:
-                                    email_mutated = True
-                                    ops_applied.append(f"removed:{rem_id}")
-                                    doc_snapshot = compile_email_document(
-                                        working_envelope, working_blocks, ds, version=next_version
-                                    )
-                                    yield (
-                                        "block.removed",
-                                        {
-                                            "block_id": rem_id,
-                                            "blocks": [b.model_dump() for b in working_blocks],
-                                            "compiled_html": doc_snapshot.compiled_html,
-                                            "qa_report": doc_snapshot.qa_report.model_dump(),
-                                        },
-                                    )
+                        elif op_name == "brand_conflict_note":
+                            note = str(op.get("note") or "").strip()
+                            if note:
+                                conflict_notes.append(note)
+                                yield ("brand.conflict_note", {"note": note})
 
-                            elif op_name == "brand_conflict_note":
-                                note = str(op.get("note") or "").strip()
-                                if note:
-                                    conflict_notes.append(note)
-                                    yield ("brand.conflict_note", {"note": note})
+                        elif op_name == "learn_preference":
+                            rule = str(op.get("rule") or "").strip()
+                            raw_cat = str(op.get("category") or "copy").strip()
+                            cat = raw_cat if raw_cat in {"copy", "visual", "structure", "subject", "cta"} else "copy"
+                            if rule:
+                                pref = LearnedPreference(
+                                    pref_id=f"pref_{uuid.uuid4().hex[:8]}",
+                                    rule=rule,
+                                    category=cat,  # type: ignore[arg-type]
+                                    learned_from_prompt=user_message[:140],
+                                )
+                                db.add_learned_preference(ds.brand_id, pref)
+                                learned_rules.append(rule)
+                                yield ("preference.learned", {"preference": pref.model_dump()})
 
-                            elif op_name == "learn_preference":
-                                rule = str(op.get("rule") or "").strip()
-                                raw_cat = str(op.get("category") or "copy").strip()
-                                cat = raw_cat if raw_cat in {"copy", "visual", "structure", "subject", "cta"} else "copy"
-                                if rule:
-                                    pref = LearnedPreference(
-                                        pref_id=f"pref_{uuid.uuid4().hex[:8]}",
-                                        rule=rule,
-                                        category=cat,  # type: ignore[arg-type]
-                                        learned_from_prompt=user_message[:140],
-                                    )
-                                    db.add_learned_preference(ds.brand_id, pref)
-                                    learned_rules.append(rule)
-                                    yield ("preference.learned", {"preference": pref.model_dump()})
+                        elif op_name == "assistant_message":
+                            msg_text = str(op.get("text") or "").strip()
+                            if msg_text:
+                                assistant_reply = msg_text
+                                yield ("assistant.message", {"text": msg_text})
 
-                            elif op_name == "assistant_message":
-                                msg_text = str(op.get("text") or "").strip()
-                                if msg_text:
-                                    assistant_reply = msg_text
-                                    yield ("assistant.message", {"text": msg_text})
+            elif event.kind == "usage" and event.usage:
+                resolved_model = event.model or call_model
+                if event.response_id:
+                    last_response_id = event.response_id
+                total_usage = total_usage.add(usage_from_openrouter(event.usage, resolved_model))
 
-            elif ev_type == "interaction.completed":
-                inter = getattr(event, "interaction", None) or (
-                    event.get("interaction") if isinstance(event, dict) else None
-                )
-                if inter is not None:
-                    inter_status = getattr(inter, "status", None) or (
-                        inter.get("status") if isinstance(inter, dict) else None
-                    )
-                    if inter_status != "requires_continuation":
-                        saw_completed = True
-                    if inter_status in ("failed", "cancelled"):
-                        stream_errors.append(f"Gemini interaction status: {inter_status}")
-                    inter_id = getattr(inter, "id", None) or (
-                        inter.get("id") if isinstance(inter, dict) else None
-                    )
-                    if inter_id:
-                        last_interaction_id = str(inter_id)
-                    raw_usage = getattr(inter, "usage", None) or (
-                        inter.get("usage") if isinstance(inter, dict) else None
-                    )
-                    total_usage = total_usage.add(usage_from_sdk(raw_usage, call_model))
+            elif event.kind == "done":
+                if event.response_id:
+                    last_response_id = event.response_id
+                saw_completed = True
 
     used_model = active_model
     last_productive_model: str | None = None
-    cascade_attempts = build_model_cascade(active_model, is_auto=is_auto)
+    cascade_attempts = build_task_cascade(mode, active_model, is_auto=is_auto)
     last_failure_reason = ""
 
     try:
         for idx, (attempt_model, attempt_label) in enumerate(cascade_attempts):
             used_model = attempt_model
-            thinking = "low"
+            effort = "low"
             ops_before_attempt = len(ops_applied)
 
             if idx == 0:
@@ -645,7 +568,7 @@ async def stream_studio_turn(
                     "agent.status",
                     {
                         "status": "connecting",
-                        "message": f"Connected to {attempt_model} ({thinking} thinking)...",
+                        "message": f"Streaming via {attempt_model} ({mode} · {effort} reasoning)...",
                     },
                 )
             else:
@@ -683,7 +606,7 @@ async def stream_studio_turn(
                 )
 
             try:
-                async for sse_pair in _consume_stream(prompt_for_attempt, thinking, attempt_model):
+                async for sse_pair in _consume_stream(prompt_for_attempt, effort, attempt_model):
                     yield sse_pair
             except asyncio.CancelledError:
                 return
@@ -721,7 +644,7 @@ async def stream_studio_turn(
         if create_empty_failure or patch_empty_failure:
             detail = (
                 last_failure_reason
-                or "All candidate Gemini models are currently overloaded (503 high demand)."
+                or "All candidate OpenRouter providers failed on this turn."
             )
             yield (
                 "error",
@@ -753,12 +676,11 @@ async def stream_studio_turn(
         final_doc = db.save_email_version(session_id, compiled)
         saved_version = final_doc.version
     elif email_mutated and not working_blocks and current_doc:
-        # Never commit an empty email if all blocks were accidentally dropped
         final_doc = current_doc
         saved_version = current_doc.version
 
-    if last_interaction_id:
-        db.update_session_meta(session_id, latest_interaction_id=last_interaction_id)
+    if last_response_id:
+        db.update_session_meta(session_id, latest_interaction_id=last_response_id)
 
     if not assistant_reply:
         if email_mutated:

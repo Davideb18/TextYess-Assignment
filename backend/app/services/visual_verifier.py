@@ -1,22 +1,20 @@
-"""Playwright 600px/375px live render verifier + optional multimodal Gemini visual QA audit."""
+"""Playwright 600px/375px live render verifier + optional multimodal OpenRouter visual QA audit."""
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import os
 
-from google import genai
 from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.schemas.design_system import DesignSystem
 from app.schemas.email_document import EmailDocument, QAIssue, QAReport
-from app.services.brand_analyzer import build_gemini_json_schema
-from app.services.cost_tracker import TokenUsage, usage_from_sdk
+from app.services.brand_analyzer import build_compact_json_schema, extract_json_object
+from app.services.cost_tracker import TokenUsage, usage_from_openrouter
 from app.services.email_compiler import compile_email_document
-from app.services.gemini_client import create_fast_genai_client
+from app.services.openrouter_client import OpenRouterClient, build_task_cascade
 
 
 class VisualAuditFeedback(BaseModel):
@@ -43,7 +41,7 @@ async def verify_email_render(
     ds: DesignSystem,
     *,
     include_visual_audit: bool = False,
-    client: genai.Client | None = None,
+    client: OpenRouterClient | None = None,
 ) -> RenderVerificationResult:
     """Render compiled HTML in headless Chromium to catch overflow and broken images."""
     from playwright.async_api import async_playwright
@@ -55,7 +53,6 @@ async def verify_email_render(
     rendered_height = 0
     screenshot_b64: str | None = None
 
-    # Inline any local uploaded assets as data URIs so Playwright renders them cleanly from about:blank
     renderable_html = compile_email_document(
         doc.envelope, doc.blocks, ds, version=doc.version, standalone_export=True
     ).compiled_html
@@ -63,7 +60,6 @@ async def verify_email_render(
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
         try:
-            # Desktop 640px check (600px email + 20px side gutters)
             ctx = await browser.new_context(viewport={"width": 660, "height": 960})
             page = await ctx.new_page()
             await page.set_content(renderable_html, wait_until="load", timeout=10000)
@@ -88,7 +84,6 @@ async def verify_email_render(
             screenshot_b64 = base64.b64encode(png_bytes).decode("ascii")
             await ctx.close()
 
-            # Mobile 375px overflow check
             m_ctx = await browser.new_context(viewport={"width": 375, "height": 812})
             m_page = await m_ctx.new_page()
             await m_page.set_content(renderable_html, wait_until="load", timeout=10000)
@@ -130,10 +125,10 @@ async def verify_email_render(
     audit_usage: TokenUsage | None = None
 
     if include_visual_audit and screenshot_b64:
-        key = settings.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
-        ai = client or (create_fast_genai_client(api_key=key, timeout_ms=18_000) if key else None)
+        key = settings.openrouter_api_key or os.environ.get("OPENROUTER_API_KEY", "")
+        ai = client or (OpenRouterClient(api_key=key) if key else None)
         if ai:
-            audit_model = settings.gemini_qa_model
+            audit_schema = json.dumps(build_compact_json_schema(VisualAuditFeedback), separators=(",", ":"))
             compact_ds = {
                 "brand_name": ds.brand_name,
                 "theme_mode": ds.palette.theme_mode,
@@ -152,47 +147,52 @@ async def verify_email_render(
                 "voice_pillars": ds.voice.tone_pillars,
                 "forbidden_patterns": ds.voice.forbidden_patterns,
             }
-            last_audit_err: Exception | None = None
-            for candidate_model in (
-                audit_model,
-                "gemini-2.5-flash",
-                "gemini-3.5-flash",
-                "gemini-3.6-flash",
-            ):
-                try:
-                    interaction = await asyncio.wait_for(
-                        ai.aio.interactions.create(
-                            model=candidate_model,
-                            system_instruction=(
-                                "You are a strict Email Design QA Reviewer. Inspect the rendered email screenshot "
-                                "against the brand Design System JSON. Check visual hierarchy, contrast, spacing, "
-                                "CTA visibility, and brand fidelity. If anything looks off-brand or cramped, provide "
-                                "a concise `suggested_fix_prompt` the user can send to the Studio agent."
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a strict Email Design QA Reviewer. Inspect the rendered email screenshot "
+                        "against the brand Design System JSON. Check visual hierarchy, contrast, spacing, "
+                        "CTA visibility, and brand fidelity. Output ONLY valid JSON matching the schema."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"SCHEMA={audit_schema}\n"
+                                f"Brand Design System:\n{json.dumps(compact_ds, separators=(',', ':'))}\n"
+                                f"Subject: {doc.envelope.subject_line}"
                             ),
-                            input=[
-                                {
-                                    "type": "text",
-                                    "text": f"Brand Design System:\n{json.dumps(compact_ds, separators=(',', ':'))}\nSubject: {doc.envelope.subject_line}",
-                                },
-                                {"type": "image", "data": screenshot_b64, "mime_type": "image/png"},
-                            ],
-                            automatic_continuation=False,
-                            response_format={
-                                "type": "text",
-                                "mime_type": "application/json",
-                                "schema": build_gemini_json_schema(VisualAuditFeedback),
-                            },
-                            generation_config={
-                                "temperature": 0.1,
-                                "max_output_tokens": 1536,
-                                "thinking_level": "low",
-                            },
-                            store=False,
-                        ),
-                        timeout=16.0,
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{screenshot_b64}"},
+                        },
+                    ],
+                },
+            ]
+
+            last_audit_err: Exception | None = None
+            qa_cascade = build_task_cascade("qa", settings.openrouter_qa_model, is_auto=True)
+            for candidate_model, _ in qa_cascade:
+                resp_fmt = None if candidate_model.startswith("anthropic/") else {"type": "json_object"}
+                try:
+                    resp = await ai.chat_completion(
+                        model=candidate_model,
+                        messages=messages,
+                        temperature=0.1,
+                        max_tokens=1024,
+                        response_format=resp_fmt,
+                        reasoning_effort="low",
+                        timeout=18.0,
                     )
-                    visual_audit = VisualAuditFeedback.model_validate_json(interaction.output_text or "{}")
-                    audit_usage = usage_from_sdk(getattr(interaction, "usage", None), candidate_model)
+                    visual_audit = VisualAuditFeedback.model_validate_json(
+                        extract_json_object(resp.content)
+                    )
+                    audit_usage = usage_from_openrouter(resp.usage, resp.model or candidate_model)
                     for item in visual_audit.issues:
                         issues.append(QAIssue(severity="warning", code="VISUAL_AUDIT_NOTE", message=item))
                     last_audit_err = None
@@ -206,14 +206,16 @@ async def verify_email_render(
                     QAIssue(
                         severity="info",
                         code="VISUAL_AUDIT_SKIPPED",
-                        message=f"Deterministic Playwright render checks passed, while optional AI visual audit was skipped ({last_audit_err}).",
+                        message=(
+                            "Deterministic Playwright render checks passed, while optional AI visual audit "
+                            f"was skipped ({last_audit_err})."
+                        ),
                     )
                 )
 
     updated_qa = doc.qa_report.model_copy(
         update={
             "passed": not any(i.severity == "error" for i in issues),
-            "horizontal_overflow_px": desktop_overflow,
             "issues": issues,
         }
     )

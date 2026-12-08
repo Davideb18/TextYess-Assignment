@@ -13,10 +13,10 @@ if [[ -f "$ROOT_DIR/.env" ]]; then
   set +a
 fi
 
-if [[ -z "${GEMINI_API_KEY:-}" ]]; then
-  echo "Error: GEMINI_API_KEY is not set."
+if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then
+  echo "Error: OPENROUTER_API_KEY is not set."
   echo "Set it in .env (see .env.example) or run:"
-  echo "  GEMINI_API_KEY=your_key ./run.sh"
+  echo "  OPENROUTER_API_KEY=your_key ./run.sh"
   exit 1
 fi
 

@@ -114,7 +114,7 @@ async def extract_brand_stream(
                     "progress": 60,
                     "ceiling": 91,
                     "label": (
-                        f"Synthesizing structured Design System with {settings.gemini_brand_model} "
+                        f"Synthesizing structured Design System with {settings.openrouter_brand_model} "
                         f"({len(harvest.assets)} verified web assets, method={harvest.scrape_method})..."
                     ),
                 },

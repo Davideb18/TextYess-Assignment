@@ -1,15 +1,13 @@
-"""Multimodal Brand Analyzer: fuses DOM telemetry, screenshots, and brand docs via Gemini Interactions API."""
+"""Multimodal Brand Analyzer: fuses DOM telemetry, screenshots, and brand docs via OpenRouter."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
-import os
-import tempfile
 import uuid
 from typing import Any
 
-from google import genai
 from pydantic import BaseModel
 
 from app.config import settings
@@ -22,10 +20,15 @@ from app.schemas.design_system import (
     normalize_hex,
 )
 from app.services.color_math import contrast_ratio, pick_readable_text_color
-from app.services.cost_tracker import TokenUsage, usage_from_sdk
+from app.services.cost_tracker import TokenUsage, usage_from_openrouter
 from app.services.documents import ParsedDocument
-from app.services.gemini_client import build_model_cascade, create_fast_genai_client
 from app.services.harvester import WebsiteHarvestResult
+from app.services.openrouter_client import (
+    OpenRouterAPIError,
+    OpenRouterClient,
+    OpenRouterResponse,
+    build_task_cascade,
+)
 
 BRAND_SYSTEM_INSTRUCTION = """You are a principal Brand Systems & Email Design Architect.
 Your job is to synthesize a structured, production-ready Email Design System from the provided evidence:
@@ -52,7 +55,7 @@ CRITICAL RULES:
 
 
 def _dereference_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Inline $defs/$ref and strip JSON Schema keywords unsupported by Gemini response_format."""
+    """Inline $defs/$ref and strip verbose JSON Schema keywords for compact prompt injection."""
     defs = schema.get("$defs", {})
     unsupported = {
         "$defs",
@@ -80,7 +83,6 @@ def _dereference_schema(schema: dict[str, Any]) -> dict[str, Any]:
             resolved = {**target, **merged}
             return _walk(resolved)
 
-        # Keep Optional[T] as valid JSON Schema 2020-12 (avoid OpenAPI-only 'nullable')
         if "anyOf" in node and isinstance(node["anyOf"], list):
             non_null = [b for b in node["anyOf"] if b != {"type": "null"}]
             if len(non_null) == 1:
@@ -100,7 +102,7 @@ def _dereference_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return _walk(schema)
 
 
-def build_gemini_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
+def build_compact_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
     return _dereference_schema(model_cls.model_json_schema())
 
 
@@ -132,7 +134,8 @@ def enforce_conflict_precedence(conflicts: list[SourceConflict]) -> list[SourceC
     return normalized
 
 
-def _strip_json_fences(raw_text: str) -> str:
+def extract_json_object(raw_text: str) -> str:
+    """Strip markdown fences and extract the outermost JSON object cleanly."""
     text = (raw_text or "").strip()
     if text.startswith("```"):
         lines = text.splitlines()
@@ -141,26 +144,50 @@ def _strip_json_fences(raw_text: str) -> str:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         text = "\n".join(lines).strip()
-    return text
 
+    if text.startswith("{") and text.endswith("}"):
+        return text
 
-def _get_genai_client(api_key: str | None = None) -> genai.Client:
-    return create_fast_genai_client(api_key=api_key, timeout_ms=45_000)
+    start = text.find("{")
+    if start == -1:
+        return text
+
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : idx + 1]
+    return text[start:]
 
 
 async def synthesize_design_system(
     harvest: WebsiteHarvestResult,
     documents: list[ParsedDocument],
     *,
-    client: genai.Client | None = None,
+    client: OpenRouterClient | None = None,
     model: str | None = None,
     on_status: Any = None,
 ) -> tuple[DesignSystem, TokenUsage]:
-    """Run multimodal Gemini synthesis and deterministic post-processing into DesignSystem."""
-    active_model = model or settings.gemini_brand_model
-    ai = client or _get_genai_client()
+    """Run multimodal OpenRouter synthesis and deterministic post-processing into DesignSystem."""
+    active_model = model or settings.openrouter_brand_model
+    ai = client or OpenRouterClient()
 
-    # Build multimodal input blocks
     evidence_payload = {
         "website_url": harvest.final_url,
         "scrape_method": harvest.scrape_method,
@@ -186,15 +213,15 @@ async def synthesize_design_system(
         ],
     }
 
-    schema = build_gemini_json_schema(DesignSystemDraft)
+    schema = build_compact_json_schema(DesignSystemDraft)
     compact_schema_str = json.dumps(schema, separators=(",", ":"))
 
-    input_blocks: list[dict[str, Any]] = [
+    user_parts_base: list[dict[str, Any]] = [
         {
             "type": "text",
             "text": (
                 "Synthesize the brand's structured Email Design System from the telemetry and attached media below. "
-                "Output ONLY valid JSON matching this JSON schema exactly (no markdown fences, no extra keys):\n"
+                "Output ONLY valid JSON matching this JSON schema exactly (no markdown fences, no prose, no extra keys):\n"
                 f"SCHEMA={compact_schema_str}\n\n"
                 "EVIDENCE="
                 + json.dumps(evidence_payload, ensure_ascii=False, separators=(",", ":"))
@@ -203,122 +230,111 @@ async def synthesize_design_system(
     ]
 
     if harvest.screenshot_b64:
-        input_blocks.append(
+        user_parts_base.append(
             {
-                "type": "image",
-                "data": harvest.screenshot_b64,
-                "mime_type": "image/jpeg",
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{harvest.screenshot_b64}"},
             }
         )
 
     for doc in documents:
         if doc.doc_type == "uploaded_image" and doc.image_b64:
-            input_blocks.append(
+            user_parts_base.append(
                 {
-                    "type": "image",
-                    "data": doc.image_b64,
-                    "mime_type": doc.mime_type,
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{doc.mime_type};base64,{doc.image_b64}"},
                 }
             )
 
-    uploaded_gemini_files: list[str] = []
-    temp_paths: list[str] = []
+    pdf_parts: list[dict[str, Any]] = []
+    for doc in documents:
+        if doc.doc_type == "brand_guideline_pdf" and doc.raw_bytes:
+            pdf_b64 = base64.b64encode(doc.raw_bytes).decode("ascii")
+            pdf_parts.append(
+                {
+                    "type": "file",
+                    "file": {
+                        "filename": doc.filename,
+                        "file_data": f"data:application/pdf;base64,{pdf_b64}",
+                    },
+                }
+            )
 
-    try:
-        # Upload PDFs via Files API so Gemini inspects visual swatches & typography pages too
-        for doc in documents:
-            if doc.doc_type == "brand_guideline_pdf" and doc.raw_bytes:
-                tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
-                tmp.write(doc.raw_bytes)
-                tmp.close()
-                temp_paths.append(tmp.name)
-                try:
-                    uploaded = await asyncio.to_thread(ai.files.upload, file=tmp.name)
-                    uploaded_gemini_files.append(uploaded.name)
-                    input_blocks.append(
-                        {
-                            "type": "document",
-                            "uri": uploaded.uri,
-                            "mime_type": uploaded.mime_type or "application/pdf",
-                        }
-                    )
-                except Exception:
-                    # Fallback: PDF text excerpt is already in evidence_payload above
-                    harvest.warnings.append(
-                        f"Uploaded PDF '{doc.filename}' fell back to extracted text mode."
-                    )
+    last_error: Exception | None = None
+    response: OpenRouterResponse | None = None
+    draft: DesignSystemDraft | None = None
+    used_model = active_model
+    warnings = list(harvest.warnings)
 
-        last_error: Exception | None = None
-        interaction: Any = None
-        draft: DesignSystemDraft | None = None
-        used_model = active_model
+    cascade_models = build_task_cascade("setup", active_model, is_auto=True)
+    use_native_pdf = bool(pdf_parts)
 
-        # Fast fail-over cascade using JSON mode (avoids 25-40s server-side grammar compilation)
-        # while enforcing 100% strict Pydantic validation locally in <1ms.
-        cascade_models = build_model_cascade(active_model, is_auto=True)
+    for attempt, (attempt_model, attempt_label) in enumerate(cascade_models):
+        per_call_timeout = 35.0 if ("flash-lite" in attempt_model or "haiku" in attempt_model or "luna" in attempt_model) else 48.0
+        parts = user_parts_base + (pdf_parts if use_native_pdf else [])
+        messages = [
+            {"role": "system", "content": BRAND_SYSTEM_INSTRUCTION},
+            {"role": "user", "content": parts},
+        ]
+        # Anthropic rejects OpenAI-style json_object on some routes; prompt + local Pydantic validation handles it cleanly.
+        resp_fmt = None if attempt_model.startswith("anthropic/") else {"type": "json_object"}
+        plugins = [{"id": "file-parser", "pdf": {"engine": "native"}}] if use_native_pdf else None
 
-        for attempt, (attempt_model, attempt_label) in enumerate(cascade_models):
-            per_call_timeout = 30.0 if "flash-lite" in attempt_model else 48.0
-            try:
-                if attempt > 0 and on_status is not None:
-                    reason_short = str(last_error or "API congestion")[:85]
-                    await on_status(
-                        f"Switching to {attempt_label} ({attempt + 1}/{len(cascade_models)}) after: {reason_short}"
-                    )
-                used_model = attempt_model
-                interaction = await asyncio.wait_for(
-                    ai.aio.interactions.create(
-                        model=attempt_model,
-                        system_instruction=BRAND_SYSTEM_INSTRUCTION,
-                        input=input_blocks,
-                        automatic_continuation=False,
-                        response_format={
-                            "type": "text",
-                            "mime_type": "application/json",
-                        },
-                        generation_config={
-                            "temperature": 0.2,
-                            "max_output_tokens": 8192,
-                            "thinking_level": "low",
-                        },
-                        store=False,
-                    ),
-                    timeout=per_call_timeout,
+        try:
+            if attempt > 0 and on_status is not None:
+                reason_short = str(last_error or "provider congestion")[:85]
+                await on_status(
+                    f"Switching to {attempt_label} ({attempt + 1}/{len(cascade_models)}) after: {reason_short}"
                 )
-                raw_json = _strip_json_fences(interaction.output_text or "")
-                draft = DesignSystemDraft.model_validate_json(raw_json)
-                break
-            except Exception as exc:
-                last_error = exc
-                if attempt < len(cascade_models) - 1:
-                    next_model = cascade_models[attempt + 1][0]
-                    await asyncio.sleep(0.3 if next_model != attempt_model else 1.0)
-                else:
-                    raise RuntimeError(
-                        f"Gemini brand synthesis failed across cascade ({attempt_model}): {exc}"
-                    ) from exc
+            used_model = attempt_model
+            response = await ai.chat_completion(
+                model=attempt_model,
+                messages=messages,
+                temperature=0.2,
+                max_tokens=8192,
+                response_format=resp_fmt,
+                reasoning_effort="low",
+                plugins=plugins,
+                timeout=per_call_timeout,
+            )
+            raw_json = extract_json_object(response.content)
+            draft = DesignSystemDraft.model_validate_json(raw_json)
+            used_model = response.model or attempt_model
+            break
+        except OpenRouterAPIError as exc:
+            last_error = exc
+            # If a provider rejects inline PDF file blocks (HTTP 400), drop the binary attachment
+            # and keep pypdf extracted text already in EVIDENCE for remaining attempts.
+            if use_native_pdf and exc.status_code == 400 and any(
+                k in str(exc).lower() for k in ("file", "pdf", "plugin", "document")
+            ):
+                use_native_pdf = False
+                warnings.append("PDF binary attachment fell back to extracted text mode.")
+            if attempt < len(cascade_models) - 1:
+                next_model = cascade_models[attempt + 1][0]
+                await asyncio.sleep(0.3 if next_model != attempt_model else 1.0)
+            else:
+                raise RuntimeError(
+                    f"Brand synthesis failed across OpenRouter cascade ({attempt_model}): {exc}"
+                ) from exc
+        except Exception as exc:
+            last_error = exc
+            if attempt < len(cascade_models) - 1:
+                next_model = cascade_models[attempt + 1][0]
+                await asyncio.sleep(0.3 if next_model != attempt_model else 1.0)
+            else:
+                raise RuntimeError(
+                    f"Brand synthesis failed across OpenRouter cascade ({attempt_model}): {exc}"
+                ) from exc
 
-        if interaction is None or draft is None:
-            raise RuntimeError(f"Brand synthesis produced no response: {last_error}")
+    if response is None or draft is None:
+        raise RuntimeError(f"Brand synthesis produced no response: {last_error}")
 
-        usage = usage_from_sdk(getattr(interaction, "usage", None), used_model)
-    finally:
-        for fname in uploaded_gemini_files:
-            try:
-                await asyncio.to_thread(ai.files.delete, name=fname)
-            except Exception:
-                pass
-        for path in temp_paths:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+    usage = usage_from_openrouter(response.usage, used_model)
 
     # Deterministic enrichment & safety guards
-    warnings = list(harvest.warnings)
     draft.conflicts = enforce_conflict_precedence(draft.conflicts)
 
-    # Compute exact WCAG contrast and fix unreadable CTA pairs deterministically
     body_contrast = contrast_ratio(draft.palette.text_primary.hex, draft.palette.background.hex)
     cta_contrast = contrast_ratio(draft.palette.cta_text.hex, draft.palette.cta_background.hex)
     if cta_contrast < 3.0:
@@ -336,7 +352,6 @@ async def synthesize_design_system(
             f"has contrast ratio {body_contrast}:1 (below WCAG AA 4.5:1); verify in Design System editor."
         )
 
-    # Merge verified assets: uploaded images first (higher intent), then website assets
     assets: list[BrandAsset] = [doc.asset for doc in documents if doc.asset is not None]
     assets.extend(harvest.assets)
 

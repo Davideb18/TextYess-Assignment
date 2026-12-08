@@ -190,7 +190,7 @@ class DesignSystem(DesignSystemDraft):
     wcag_cta_contrast: float = 0.0
     extraction_cost_usd: float = 0.0
     extraction_tokens: int = 0
-    extraction_model: str = "gemini-4-hydrogen"
+    extraction_model: str = "google/gemini-3.5-flash-lite"
     created_at: str = Field(
         default_factory=lambda: datetime.now(UTC).isoformat()
     )

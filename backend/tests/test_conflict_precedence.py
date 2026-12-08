@@ -3,10 +3,15 @@ import json
 import pytest
 
 from app.schemas.design_system import DesignSystemDraft, SourceConflict
-from app.services.brand_analyzer import build_gemini_json_schema, enforce_conflict_precedence
+from app.services.brand_analyzer import (
+    build_compact_json_schema,
+    enforce_conflict_precedence,
+    extract_json_object,
+)
 from app.services.color_math import contrast_ratio, pick_readable_text_color
-from app.services.cost_tracker import usage_from_sdk
+from app.services.cost_tracker import usage_from_openrouter
 from app.services.documents import parse_uploaded_file
+from app.services.openrouter_client import _apply_prompt_cache_control, build_task_cascade
 
 
 def test_source_conflict_precedence_reorders_reversed_pdf_vs_website() -> None:
@@ -25,13 +30,18 @@ def test_source_conflict_precedence_reorders_reversed_pdf_vs_website() -> None:
     assert fixed[0].overridden_source == "live_website"
 
 
-def test_gemini_json_schema_has_no_defs_refs_or_openapi_nullable() -> None:
-    schema = build_gemini_json_schema(DesignSystemDraft)
+def test_compact_json_schema_has_no_defs_refs_or_openapi_nullable() -> None:
+    schema = build_compact_json_schema(DesignSystemDraft)
     dumped = json.dumps(schema)
     assert "$defs" not in dumped
     assert "$ref" not in dumped
     assert '"nullable"' not in dumped
     assert "palette" in schema["properties"]
+
+
+def test_extract_json_object_handles_fences_and_preamble() -> None:
+    assert extract_json_object('```json\n{"a": 1}\n```') == '{"a": 1}'
+    assert extract_json_object('Here is the JSON:\n{"a": {"b": "}"}}\nDone.') == '{"a": {"b": "}"}}'
 
 
 def test_past_html_email_parser_extracts_styles_and_ctas() -> None:
@@ -60,20 +70,51 @@ def test_unsupported_document_rejected() -> None:
         parse_uploaded_file("archive.zip", "application/zip", b"PK\x03\x04")
 
 
-def test_wcag_contrast_and_cost_tracker_cached_discount() -> None:
+def test_wcag_contrast_and_openrouter_cost_telemetry() -> None:
     assert contrast_ratio("#FFFFFF", "#000000") == 21.0
     assert pick_readable_text_color("#0B0B0B") == "#FFFFFF"
     assert pick_readable_text_color("#FAF8F5") == "#111111"
 
-    usage = usage_from_sdk(
+    # 1. Exact billed OpenRouter cost takes precedence
+    exact = usage_from_openrouter(
         {
-            "total_input_tokens": 10_000,
-            "total_cached_tokens": 6_000,
-            "total_output_tokens": 1_000,
-            "total_thought_tokens": 500,
-            "total_tokens": 11_500,
+            "prompt_tokens": 5_000,
+            "completion_tokens": 1_200,
+            "total_tokens": 6_200,
+            "prompt_tokens_details": {"cached_tokens": 3_000},
+            "completion_tokens_details": {"reasoning_tokens": 200},
+            "cost": 0.0163,
         },
-        "gemini-4-hydrogen",
+        "anthropic/claude-sonnet-5.5",
     )
-    # 4k uncached in ($0.006) + 6k cached in ($0.00045) + 1.5k out+thought ($0.01125) = $0.0177
-    assert abs(usage.estimated_cost_usd - 0.0177) < 1e-6
+    assert exact.cached_tokens == 3_000
+    assert exact.thought_tokens == 200
+    assert abs(exact.estimated_cost_usd - 0.0163) < 1e-6
+
+    # 2. Fallback table calculation when `cost` is absent
+    fallback = usage_from_openrouter(
+        {
+            "prompt_tokens": 10_000,
+            "completion_tokens": 2_000,
+            "total_tokens": 12_000,
+            "prompt_tokens_details": {"cached_tokens": 6_000},
+            "completion_tokens_details": {"reasoning_tokens": 400},
+        },
+        "anthropic/claude-sonnet-5.5",
+    )
+    # 4k uncached in ($0.008) + 6k cached in ($0.0006) + 2k completion ($0.020) = $0.0286
+    assert abs(fallback.estimated_cost_usd - 0.0286) < 1e-6
+
+
+def test_openrouter_cache_control_and_cross_provider_cascades() -> None:
+    msgs = [{"role": "system", "content": "Brand DS"}, {"role": "user", "content": "Hi"}]
+    anth = _apply_prompt_cache_control(msgs, "anthropic/claude-sonnet-5.5")
+    assert isinstance(anth[0]["content"], list)
+    assert anth[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+    goog = _apply_prompt_cache_control(msgs, "google/gemini-3.5-flash-lite")
+    assert goog[0]["content"] == "Brand DS"
+
+    setup_models = [m for m, _ in build_task_cascade("setup", "google/gemini-3.5-flash-lite")]
+    providers = {m.split("/")[0] for m in setup_models}
+    assert {"google", "anthropic", "openai"}.issubset(providers)

@@ -112,14 +112,17 @@ export function App() {
         </nav>
 
         <div className="hidden items-center gap-2 text-xs text-slate-500 sm:flex">
-          {health && !health.gemini_key_configured ? (
+          {health && !health.openrouter_key_configured ? (
             <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 font-medium text-amber-800">
               <AlertTriangle className="h-3.5 w-3.5" />
-              GEMINI_API_KEY missing
+              OPENROUTER_API_KEY missing
             </span>
           ) : (
-            <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] text-slate-600">
-              {health?.studio_model || "gemini-3.5-flash-lite"}
+            <span
+              className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] text-slate-600"
+              title="OpenRouter task-specialized router (Create / Patch)"
+            >
+              OpenRouter · {health?.studio_model || "claude-sonnet-5.5 / haiku-5.5"}
             </span>
           )}
         </div>

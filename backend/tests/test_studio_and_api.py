@@ -1,5 +1,4 @@
 import json
-from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,6 +14,7 @@ from app.schemas.design_system import (
     TypographySpec,
     VoiceProfile,
 )
+from app.services.openrouter_client import OpenRouterStreamEvent
 from app.services.studio_agent import (
     _build_turn_prompt,
     build_brand_system_instruction,
@@ -54,19 +54,17 @@ def _seed_brand(db: Database) -> DesignSystem:
     return db.save_brand(ds)
 
 
-class _FakeAsyncClient:
-    """In-memory Interactions API stub strictly for unit-testing streaming state transitions."""
+class _FakeOpenRouterClient:
+    """In-memory OpenRouter stub strictly for unit-testing streaming state transitions."""
 
-    def __init__(self, scripted_events: list[dict]) -> None:
+    def __init__(self, scripted_events: list[OpenRouterStreamEvent]) -> None:
         self._events = scripted_events
-        self.aio = SimpleNamespace(interactions=SimpleNamespace(create=self._create))
+        self.models_called: list[str] = []
 
-    async def _create(self, **kwargs):
-        async def _gen():
-            for ev in self._events:
-                yield ev
-
-        return _gen()
+    async def stream_chat_completion(self, *, model: str, **kwargs):
+        self.models_called.append(model)
+        for ev in self._events:
+            yield ev
 
 
 @pytest.mark.asyncio
@@ -75,7 +73,7 @@ async def test_studio_create_then_surgical_patch_and_learning_loop(tmp_path) -> 
     brand = _seed_brand(db)
     session = db.create_session(brand.brand_id, title="Black Friday")
 
-    # Turn 1: CREATE mode streams envelope + 3 blocks
+    # Turn 1: CREATE mode routes to Claude Sonnet 5.5 and streams envelope + 3 blocks
     turn1_text = "\n".join(
         [
             json.dumps(
@@ -121,27 +119,24 @@ async def test_studio_create_then_surgical_patch_and_learning_loop(tmp_path) -> 
         ]
     )
 
-    fake_turn1 = _FakeAsyncClient(
+    fake_turn1 = _FakeOpenRouterClient(
         [
-            {
-                "event_type": "step.delta",
-                "delta": {"type": "thought_summary", "content": {"type": "text", "text": "Planning 3 blocks."}},
-            },
-            {"event_type": "step.delta", "delta": {"type": "text", "text": turn1_text}},
-            {
-                "event_type": "interaction.completed",
-                "interaction": {
-                    "id": "int_1",
-                    "status": "completed",
-                    "usage": {
-                        "total_input_tokens": 3000,
-                        "total_cached_tokens": 0,
-                        "total_output_tokens": 900,
-                        "total_thought_tokens": 200,
-                        "total_tokens": 4100,
-                    },
+            OpenRouterStreamEvent(kind="reasoning", text="Planning 3 Italian blocks."),
+            OpenRouterStreamEvent(kind="text", text=turn1_text),
+            OpenRouterStreamEvent(
+                kind="usage",
+                model="anthropic/claude-sonnet-5.5",
+                response_id="gen_1",
+                usage={
+                    "prompt_tokens": 3000,
+                    "completion_tokens": 1100,
+                    "total_tokens": 4100,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                    "completion_tokens_details": {"reasoning_tokens": 200},
+                    "cost": 0.017,
                 },
-            },
+            ),
+            OpenRouterStreamEvent(kind="done", response_id="gen_1"),
         ]
     )
 
@@ -155,6 +150,7 @@ async def test_studio_create_then_surgical_patch_and_learning_loop(tmp_path) -> 
         )
     ]
     names1 = [e[0] for e in events1]
+    assert fake_turn1.models_called == ["anthropic/claude-sonnet-5.5"]
     assert "turn.started" in names1
     assert "thought.delta" in names1
     assert "envelope.updated" in names1
@@ -166,7 +162,7 @@ async def test_studio_create_then_surgical_patch_and_learning_loop(tmp_path) -> 
     assert len(v1.blocks) == 3
     assert "20% di sconto" in v1.compiled_html
 
-    # Turn 2: PATCH mode edits ONLY hero-offer + envelope and saves a learned preference
+    # Turn 2: PATCH mode routes to Claude Haiku 5.5, edits ONLY hero-offer + envelope, saves learned preference
     turn2_text = "\n".join(
         [
             json.dumps(
@@ -198,23 +194,23 @@ async def test_studio_create_then_surgical_patch_and_learning_loop(tmp_path) -> 
         ]
     )
 
-    fake_turn2 = _FakeAsyncClient(
+    fake_turn2 = _FakeOpenRouterClient(
         [
-            {"event_type": "step.delta", "delta": {"type": "text", "text": turn2_text}},
-            {
-                "event_type": "interaction.completed",
-                "interaction": {
-                    "id": "int_2",
-                    "status": "completed",
-                    "usage": {
-                        "total_input_tokens": 3600,
-                        "total_cached_tokens": 2800,
-                        "total_output_tokens": 420,
-                        "total_thought_tokens": 100,
-                        "total_tokens": 4120,
-                    },
+            OpenRouterStreamEvent(kind="text", text=turn2_text),
+            OpenRouterStreamEvent(
+                kind="usage",
+                model="anthropic/claude-haiku-5.5",
+                response_id="gen_2",
+                usage={
+                    "prompt_tokens": 3600,
+                    "completion_tokens": 520,
+                    "total_tokens": 4120,
+                    "prompt_tokens_details": {"cached_tokens": 2800},
+                    "completion_tokens_details": {"reasoning_tokens": 100},
+                    "cost": 0.0004,
                 },
-            },
+            ),
+            OpenRouterStreamEvent(kind="done", response_id="gen_2"),
         ]
     )
 
@@ -228,6 +224,7 @@ async def test_studio_create_then_surgical_patch_and_learning_loop(tmp_path) -> 
         )
     ]
     names2 = [e[0] for e in events2]
+    assert fake_turn2.models_called == ["anthropic/claude-haiku-5.5"]
     assert names2.count("block.committed") == 1
     assert "preference.learned" in names2
 
@@ -235,11 +232,9 @@ async def test_studio_create_then_surgical_patch_and_learning_loop(tmp_path) -> 
     assert v2 is not None
     assert [b.block_id for b in v2.blocks] == ["header-brand", "hero-offer", "footer-legal"]
     assert "30% di sconto" in v2.compiled_html
-    # Header and footer remained completely untouched
     assert v2.blocks[0].html_fragment == v1.blocks[0].html_fragment
     assert v2.blocks[2].html_fragment == v1.blocks[2].html_fragment
 
-    # Learned preference persisted on brand and automatically injected into future prompts
     refreshed_brand = db.get_brand(brand.brand_id)
     assert refreshed_brand is not None
     assert len(refreshed_brand.learned_preferences) == 1
@@ -252,6 +247,7 @@ def test_fastapi_routes_and_export(tmp_path) -> None:
         health = client.get("/api/health")
         assert health.status_code == 200
         assert health.json()["status"] == "ok"
+        assert "openrouter_key_configured" in health.json()
 
         brand = _seed_brand(app.state.db)
         listed = client.get("/api/brands")
@@ -328,14 +324,10 @@ async def test_interrupted_zero_token_stream_triggers_escalation_and_error(tmp_p
     brand = _seed_brand(db)
     sess = db.create_session(brand.brand_id)
 
-    # Simulate Gemini emitting only a thought delta then failing without interaction.completed
-    broken_client = _FakeAsyncClient(
+    broken_client = _FakeOpenRouterClient(
         [
-            {
-                "event_type": "step.delta",
-                "delta": {"type": "thought_summary", "content": {"type": "text", "text": "Thinking..."}},
-            },
-            {"event_type": "error", "error": {"message": "429 rate limit"}},
+            OpenRouterStreamEvent(kind="reasoning", text="Thinking..."),
+            OpenRouterStreamEvent(kind="error", error="HTTP 429: rate limit exceeded"),
         ]
     )
 
@@ -349,8 +341,9 @@ async def test_interrupted_zero_token_stream_triggers_escalation_and_error(tmp_p
         )
     ]
     names = [e[0] for e in events]
-    assert "agent.status" in names  # Escalation attempted
-    assert "error" in names  # Surfaced real error instead of 'No email changes were needed'
+    assert len(broken_client.models_called) >= 2
+    assert "agent.status" in names
+    assert "error" in names
     assert "turn.completed" not in names
 
 
@@ -363,13 +356,10 @@ async def test_failover_recovers_after_503_on_first_attempt(tmp_path) -> None:
     calls: list[str] = []
 
     class _FlakyThenHealthyClient:
-        def __init__(self) -> None:
-            self.aio = SimpleNamespace(interactions=SimpleNamespace(create=self._create))
-
-        async def _create(self, **kwargs):
-            calls.append(kwargs.get("model", ""))
+        async def stream_chat_completion(self, *, model: str, **kwargs):
+            calls.append(model)
             if len(calls) == 1:
-                raise RuntimeError("503 UNAVAILABLE: experiencing high demand")
+                raise RuntimeError("HTTP 503: upstream provider overloaded")
 
             payload = "\n".join(
                 [
@@ -392,22 +382,16 @@ async def test_failover_recovers_after_503_on_first_attempt(tmp_path) -> None:
                             "html_fragment": "<table><tr><td>Recovered email</td></tr></table>",
                         }
                     ),
-                    json.dumps({"op": "assistant_message", "text": "Done after fast retry."}),
+                    json.dumps({"op": "assistant_message", "text": "Done after cross-provider failover."}),
                 ]
             )
-
-            async def _gen():
-                yield {"event_type": "step.delta", "delta": {"type": "text", "text": payload}}
-                yield {
-                    "event_type": "interaction.completed",
-                    "interaction": {
-                        "id": "int_ok",
-                        "status": "completed",
-                        "usage": {"total_input_tokens": 1200, "total_output_tokens": 300, "total_tokens": 1500},
-                    },
-                }
-
-            return _gen()
+            yield OpenRouterStreamEvent(kind="text", text=payload)
+            yield OpenRouterStreamEvent(
+                kind="usage",
+                model=model,
+                usage={"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500, "cost": 0.0027},
+            )
+            yield OpenRouterStreamEvent(kind="done")
 
     events = [
         ev
@@ -420,6 +404,8 @@ async def test_failover_recovers_after_503_on_first_attempt(tmp_path) -> None:
     ]
     names = [e[0] for e in events]
     assert len(calls) == 2
+    assert calls[0].startswith("anthropic/")
+    assert calls[1].startswith("openai/")  # Cross-provider failover!
     assert "agent.status" in names
     assert "block.committed" in names
     assert names[-1] == "turn.completed"
@@ -434,11 +420,9 @@ async def test_mid_stream_drop_resumes_remaining_blocks_without_duplicates(tmp_p
     prompts_seen: list[str] = []
 
     class _MidStreamDropClient:
-        def __init__(self) -> None:
-            self.aio = SimpleNamespace(interactions=SimpleNamespace(create=self._create))
-
-        async def _create(self, **kwargs):
-            prompts_seen.append(kwargs.get("input", ""))
+        async def stream_chat_completion(self, *, messages: list[dict], model: str, **kwargs):
+            user_prompt = str(messages[-1]["content"])
+            prompts_seen.append(user_prompt)
             if len(prompts_seen) == 1:
                 part1 = "\n".join(
                     [
@@ -454,12 +438,9 @@ async def test_mid_stream_drop_resumes_remaining_blocks_without_duplicates(tmp_p
                         ),
                     ]
                 )
-
-                async def _gen1():
-                    yield {"event_type": "step.delta", "delta": {"type": "text", "text": part1}}
-                    yield {"event_type": "error", "error": {"code": "service_unavailable", "message": "503 high demand"}}
-
-                return _gen1()
+                yield OpenRouterStreamEvent(kind="text", text=part1)
+                yield OpenRouterStreamEvent(kind="error", error="HTTP 503: provider drop")
+                return
 
             part2 = "\n".join(
                 [
@@ -475,19 +456,13 @@ async def test_mid_stream_drop_resumes_remaining_blocks_without_duplicates(tmp_p
                     json.dumps({"op": "assistant_message", "text": "Completed after mid-stream resume."}),
                 ]
             )
-
-            async def _gen2():
-                yield {"event_type": "step.delta", "delta": {"type": "text", "text": part2}}
-                yield {
-                    "event_type": "interaction.completed",
-                    "interaction": {
-                        "id": "int_resumed",
-                        "status": "completed",
-                        "usage": {"total_input_tokens": 1100, "total_output_tokens": 250, "total_tokens": 1350},
-                    },
-                }
-
-            return _gen2()
+            yield OpenRouterStreamEvent(kind="text", text=part2)
+            yield OpenRouterStreamEvent(
+                kind="usage",
+                model=model,
+                usage={"prompt_tokens": 1100, "completion_tokens": 250, "total_tokens": 1350, "cost": 0.0021},
+            )
+            yield OpenRouterStreamEvent(kind="done")
 
     events = [
         ev

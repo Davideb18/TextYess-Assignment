@@ -670,14 +670,14 @@ export function StudioScreen({
                 onChange={(e) => setSelectedModel(e.target.value)}
                 disabled={isStreaming}
                 className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-600 focus:outline-none"
-                title="Auto Cascade tries Flash-Lite first, then fails over immediately to Gemini 2.5 Flash and sibling Flash pools on 503/429 spikes"
+                title="Auto Router uses Claude Sonnet 5.5 for full email creation and Claude Haiku 5.5 for fast surgical edits, with 3-provider OpenRouter failover"
               >
-                <option value="auto">Auto Cascade · Flash-Lite → 2.5 Flash (fastest &amp; chill)</option>
-                <option value="gemini-2.5-flash">Gemini 2.5 Flash (stable · Free Tier friendly)</option>
-                <option value="gemini-3.5-flash">Gemini 3.5 Flash (fast)</option>
-                <option value="gemini-3.6-flash">Gemini 3.6 Flash (balanced)</option>
-                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (deep · Paid tier)</option>
-                <option value="gemini-4-carbon">Gemini 4 Carbon (flagship · Paid tier)</option>
+                <option value="auto">Auto Router · Sonnet 5.5 (create) / Haiku 5.5 (edit)</option>
+                <option value="anthropic/claude-sonnet-5.5">Claude Sonnet 5.5 (best copy &amp; HTML craft)</option>
+                <option value="anthropic/claude-haiku-5.5">Claude Haiku 5.5 (ultra-fast · $0.10/1M)</option>
+                <option value="google/gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (fast Google)</option>
+                <option value="openai/gpt-6.1-terra">GPT-6.1 Terra (balanced OpenAI)</option>
+                <option value="google/gemini-4-hydrogen">Gemini 4 Hydrogen (deep Google reasoning)</option>
               </select>
 
               {isStreaming ? (

@@ -270,7 +270,9 @@ export interface RenderVerificationResult {
 
 export interface HealthStatus {
   status: string;
-  gemini_key_configured: boolean;
+  openrouter_key_configured: boolean;
   brand_model: string;
+  create_model: string;
+  patch_model: string;
   studio_model: string;
 }

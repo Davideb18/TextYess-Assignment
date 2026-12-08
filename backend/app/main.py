@@ -51,12 +51,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, object]:
-        key_configured = bool(settings.gemini_api_key or os.environ.get("GEMINI_API_KEY"))
+        key_configured = bool(settings.openrouter_api_key or os.environ.get("OPENROUTER_API_KEY"))
         return {
             "status": "ok",
-            "gemini_key_configured": key_configured,
-            "brand_model": settings.gemini_brand_model,
-            "studio_model": settings.gemini_studio_model,
+            "openrouter_key_configured": key_configured,
+            "brand_model": settings.openrouter_brand_model,
+            "create_model": settings.openrouter_create_model,
+            "patch_model": settings.openrouter_patch_model,
+            "studio_model": f"{settings.openrouter_create_model.split('/')[-1]} / {settings.openrouter_patch_model.split('/')[-1]}",
         }
 
     # Serve production React build when present so `./run.sh` runs on one port

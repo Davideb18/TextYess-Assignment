@@ -1,4 +1,4 @@
-"""Application configuration and Gemini pricing table."""
+"""Application configuration and OpenRouter model pricing table."""
 
 from __future__ import annotations
 
@@ -9,19 +9,22 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
-# Published Gemini Developer API standard pay-as-you-go rates (USD per 1M tokens).
-# Cached input uses implicit context caching rates when prefix reuse hits.
+# Live OpenRouter list rates (USD per 1M tokens) used as fallback when OpenRouter
+# does not include exact billed `usage.cost` on a response chunk.
 MODEL_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
-    "gemini-4-hydrogen": {"input": 1.50, "cached_input": 0.075, "output": 7.50},
-    "gemini-4-neon": {"input": 3.00, "cached_input": 0.15, "output": 15.00},
-    "gemini-4-carbon": {"input": 4.00, "cached_input": 0.20, "output": 20.00},
-    "gemini-3.8-flash": {"input": 0.75, "cached_input": 0.075, "output": 3.75},
-    "gemini-3.7-flash": {"input": 0.75, "cached_input": 0.075, "output": 3.75},
-    "gemini-3.6-flash": {"input": 0.75, "cached_input": 0.075, "output": 3.75},
-    "gemini-3.5-flash": {"input": 0.50, "cached_input": 0.05, "output": 3.00},
-    "gemini-3.5-flash-lite": {"input": 0.30, "cached_input": 0.03, "output": 2.50},
-    "gemini-2.5-flash": {"input": 0.30, "cached_input": 0.03, "output": 2.50},
-    "gemini-decision-1": {"input": 0.10, "cached_input": 0.01, "output": 0.00},
+    "anthropic/claude-haiku-5.5": {"input": 0.10, "cached_input": 0.010, "output": 0.50},
+    "anthropic/claude-sonnet-5.5": {"input": 2.00, "cached_input": 0.100, "output": 10.00},
+    "anthropic/claude-opus-5.5": {"input": 4.00, "cached_input": 0.200, "output": 20.00},
+    "google/gemini-2.5-flash-lite": {"input": 0.10, "cached_input": 0.010, "output": 0.40},
+    "google/gemini-3.1-flash-lite": {"input": 0.25, "cached_input": 0.025, "output": 1.50},
+    "google/gemini-3.5-flash-lite": {"input": 0.30, "cached_input": 0.030, "output": 2.50},
+    "google/gemini-3.6-flash": {"input": 0.75, "cached_input": 0.075, "output": 3.75},
+    "google/gemini-3.7-flash": {"input": 0.75, "cached_input": 0.075, "output": 3.75},
+    "google/gemini-3.8-flash": {"input": 0.83, "cached_input": 0.083, "output": 4.12},
+    "google/gemini-4-hydrogen": {"input": 1.50, "cached_input": 0.075, "output": 7.50},
+    "openai/gpt-6-luna": {"input": 0.10, "cached_input": 0.010, "output": 0.50},
+    "openai/gpt-6.1-terra": {"input": 1.00, "cached_input": 0.050, "output": 5.00},
+    "openai/gpt-6.2-sol": {"input": 2.00, "cached_input": 0.100, "output": 10.00},
 }
 
 
@@ -32,11 +35,18 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    gemini_api_key: str = ""
-    gemini_brand_model: str = "gemini-3.5-flash-lite"
-    gemini_studio_model: str = "gemini-3.5-flash-lite"
-    gemini_qa_model: str = "gemini-3.5-flash-lite"
-    gemini_fallback_model: str = "gemini-4-hydrogen"
+    openrouter_api_key: str = ""
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+
+    # Task-specialized default models (multi-provider routing via OpenRouter):
+    # - Brand Setup: Gemini 3.5 Flash-Lite (1M ctx, fast multimodal DOM+screenshot+PDF JSON)
+    # - Studio Create: Claude Sonnet 5.5 (top editorial copy + clean email-safe HTML craft)
+    # - Studio Patch: Claude Haiku 5.5 (ultra-fast 2-4s surgical diffs, 20x cheaper)
+    # - Visual Render QA: Claude Haiku 5.5 (fast cheap vision audit)
+    openrouter_brand_model: str = "google/gemini-3.5-flash-lite"
+    openrouter_create_model: str = "anthropic/claude-sonnet-5.5"
+    openrouter_patch_model: str = "anthropic/claude-haiku-5.5"
+    openrouter_qa_model: str = "anthropic/claude-haiku-5.5"
 
     host: str = "127.0.0.1"
     port: int = 8000

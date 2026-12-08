@@ -1,11 +1,11 @@
 """End-to-end live showcase and cost benchmark runner.
 
-Runs real Gemini extractions, streaming email generations, surgical follow-up
-edits, and Playwright 600px/375px render checks on two contrasting public brands
+Runs real OpenRouter multi-provider extractions, streaming email generations, surgical
+follow-up edits, and Playwright 600px/375px render checks on two contrasting public brands
 (Velasca + conflict PDF and Nothing), capturing real UI screenshots into docs/assets/.
 
 Usage:
-    GEMINI_API_KEY=your_key uv run --directory backend python ../scripts/capture_showcase.py
+    OPENROUTER_API_KEY=your_key uv run --directory backend python ../scripts/capture_showcase.py
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ async def run_brand_case(
     if pdf_path and pdf_path.is_file():
         docs.append(parse_uploaded_file(pdf_path.name, "application/pdf", pdf_path.read_bytes()))
 
-    print(f"==> [{slug}] Synthesizing Design System with Gemini...")
+    print(f"==> [{slug}] Synthesizing Design System via OpenRouter...")
     ds, ds_usage = await synthesize_design_system(harvest, docs)
     db.save_brand(ds)
     setup_ms = int((time.perf_counter() - t0) * 1000)
@@ -159,8 +159,8 @@ async def capture_ui_screenshots(db_path: Path, cases: list[dict]) -> None:
 
 
 async def main() -> None:
-    if not os.environ.get("GEMINI_API_KEY"):
-        print("Error: GEMINI_API_KEY must be set in .env or environment before running capture_showcase.py.")
+    if not os.environ.get("OPENROUTER_API_KEY"):
+        print("Error: OPENROUTER_API_KEY must be set in .env or environment before running capture_showcase.py.")
         sys.exit(1)
 
     db_path = BACKEND_DIR / "data" / "email_agent.db"
