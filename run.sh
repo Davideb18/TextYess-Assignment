@@ -5,12 +5,16 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
 FRONTEND_DIR="$ROOT_DIR/frontend"
 
-# Load .env if present
+# Load .env if present, without clobbering an explicit inline OPENROUTER_API_KEY
+INLINE_OPENROUTER_KEY="${OPENROUTER_API_KEY:-}"
 if [[ -f "$ROOT_DIR/.env" ]]; then
   set -a
   # shellcheck disable=SC1091
   source "$ROOT_DIR/.env"
   set +a
+fi
+if [[ -n "$INLINE_OPENROUTER_KEY" ]]; then
+  export OPENROUTER_API_KEY="$INLINE_OPENROUTER_KEY"
 fi
 
 if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then
