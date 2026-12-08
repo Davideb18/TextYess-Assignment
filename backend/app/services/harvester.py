@@ -135,20 +135,30 @@ DOM_EXTRACTION_JS = r"""
     }
   }
 
-  // Navigation links
+  // Verified site links across nav, main content cards, and footer so the AI can pick contextually
   const navLinks = [];
   const seenNav = new Set();
-  for (const a of document.querySelectorAll('header a[href], nav a[href]')) {
-    const label = (a.innerText || '').trim().replace(/\s+/g, ' ');
-    const href = a.href || '';
-    if (label && label.length >= 2 && label.length <= 28 && href.startsWith('http') && !seenNav.has(href)) {
-      seenNav.add(href);
-      navLinks.push({ label, url: href });
-      if (navLinks.length >= 6) break;
+  const skipLinkWords = ['cookie', 'privacy', 'terms', 'gdpr', 'login', 'log in', 'sign in', 'sign up', 'cart', 'checkout', 'skip to', 'accedi', 'carrello'];
+  const collectLinks = (selector, area, maxTotal) => {
+    for (const a of document.querySelectorAll(selector)) {
+      if (navLinks.length >= maxTotal) break;
+      const rawLabel = (a.innerText || a.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+      const href = a.href || '';
+      if (!rawLabel || rawLabel.length < 2 || rawLabel.length > 52) continue;
+      if (!href.startsWith('http')) continue;
+      const cleanHref = href.split('#')[0].replace(/\/+$/, '');
+      if (!cleanHref || seenNav.has(cleanHref)) continue;
+      const lower = (rawLabel + ' ' + cleanHref).toLowerCase();
+      if (skipLinkWords.some(w => lower.includes(w))) continue;
+      seenNav.add(cleanHref);
+      navLinks.push({ label: rawLabel.slice(0, 48), url: href.split('#')[0], area });
     }
-  }
+  };
+  collectLinks('header a[href], nav a[href]', 'nav', 12);
+  collectLinks('main a[href], section a[href], article a[href]', 'content', 26);
+  collectLinks('footer a[href]', 'footer', 30);
 
-  // Candidate logos and product/hero images
+  // Candidate logos and product/hero images with contextual alt fallback
   const images = [];
   const seenSrc = new Set();
   for (const img of document.querySelectorAll('img')) {
@@ -157,7 +167,13 @@ DOM_EXTRACTION_JS = r"""
     const r = img.getBoundingClientRect();
     const w = img.naturalWidth || Math.round(r.width);
     const h = img.naturalHeight || Math.round(r.height);
-    const alt = (img.alt || '').trim();
+    let alt = (img.alt || '').trim();
+    if (!alt) {
+      const fig = img.closest('figure')?.querySelector('figcaption')?.innerText || '';
+      const linkTxt = img.closest('a')?.innerText || '';
+      const cardHeading = img.closest('article, section, li, div')?.querySelector('h1, h2, h3, h4')?.innerText || '';
+      alt = (fig || linkTxt || cardHeading || '').trim().replace(/\s+/g, ' ');
+    }
     const inHeader = Boolean(img.closest('header, nav, [class*="logo"]'));
     const lowerAll = (src + ' ' + alt + ' ' + String(img.className || '')).toLowerCase();
     const isLogo = inHeader && (lowerAll.includes('logo') || (w >= 40 && h >= 14 && h <= 160));
@@ -172,7 +188,7 @@ DOM_EXTRACTION_JS = r"""
       role: isLogo ? 'logo' : (r.top < 850 && w >= 600 ? 'hero' : 'product'),
       top: Math.round(r.top),
     });
-    if (images.length >= 12) break;
+    if (images.length >= 18) break;
   }
 
   // Meta and JSON-LD
@@ -444,8 +460,8 @@ async def _harvest_with_playwright(url: str) -> WebsiteHarvestResult:
                 final_url=raw.get("finalUrl", url),
                 scrape_method="playwright",
                 telemetry=telemetry,
-                assets=assets[:10],
-                navigation_links=raw.get("navLinks", [])[:6],
+                assets=assets[:18],
+                navigation_links=raw.get("navLinks", [])[:28],
                 screenshot_b64=screenshot_b64,
                 warnings=warnings,
             )
@@ -536,11 +552,17 @@ async def _harvest_with_httpx(url: str, prior_error: str) -> WebsiteHarvestResul
         )
 
     nav_links: list[dict[str, str]] = []
-    for a in soup.select("header a[href], nav a[href]")[:6]:
+    seen_urls: set[str] = set()
+    for a in soup.select("header a[href], nav a[href], main a[href], footer a[href]"):
         label = a.get_text(" ", strip=True)
         href = a.get("href")
-        if label and href and not str(href).startswith("#"):
-            nav_links.append({"label": label[:28], "url": urljoin(final_url, str(href))})
+        if label and 2 <= len(label) <= 48 and href and not str(href).startswith(("#", "mailto:", "tel:", "javascript:")):
+            full_href = urljoin(final_url, str(href)).split("#")[0]
+            if full_href not in seen_urls:
+                seen_urls.add(full_href)
+                nav_links.append({"label": label[:48], "url": full_href})
+                if len(nav_links) >= 24:
+                    break
 
     json_ld = [
         (s.string or "").strip()[:1200]

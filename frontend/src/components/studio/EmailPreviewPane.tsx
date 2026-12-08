@@ -110,7 +110,6 @@ export function EmailPreviewPane({
   const iframeInitializedRef = useRef(false);
   const inspectModeRef = useRef(inspectMode);
   inspectModeRef.current = inspectMode;
-  const boundDocRef = useRef<WeakSet<Document>>(new WeakSet());
 
   useEffect(() => {
     iframeInitializedRef.current = false;
@@ -149,27 +148,38 @@ export function EmailPreviewPane({
       }
       targetDoc.body?.classList.toggle("inspect-mode", inspectModeRef.current);
 
-      // Bind on the Document itself (survives body mutations) and guard via WeakSet
-      if (!boundDocRef.current.has(targetDoc)) {
-        boundDocRef.current.add(targetDoc);
-        targetDoc.addEventListener("click", (ev) => {
-          const target = ev.target as HTMLElement | null;
-          const anchor = target?.closest?.("a") as HTMLAnchorElement | null;
-          const cell = target?.closest?.("[data-block-id]") as HTMLElement | null;
+      // Track binding on documentElement (which doc.open() resets automatically),
+      // so every freshly written iframe document always gets a working click listener.
+      const rootEl = targetDoc.documentElement;
+      if (rootEl && rootEl.dataset.clickBound !== "1") {
+        rootEl.dataset.clickBound = "1";
+        targetDoc.addEventListener(
+          "click",
+          (ev) => {
+            const rawTarget = ev.target;
+            const el =
+              rawTarget instanceof Element
+                ? rawTarget
+                : (rawTarget as Node | null)?.parentElement || null;
+            const anchor = el?.closest?.("a") as HTMLAnchorElement | null;
+            const cell = el?.closest?.("[data-block-id]") as HTMLElement | null;
 
-          // In Test Links mode (inspectMode=false) or Cmd/Ctrl+click, let real links open in a new tab
-          if (anchor && anchor.href && (!inspectModeRef.current || ev.metaKey || ev.ctrlKey)) {
+            // In Test Links mode (inspectMode=false) or Cmd/Ctrl+click, let real links open in a new tab
+            if (anchor && anchor.href && (!inspectModeRef.current || ev.metaKey || ev.ctrlKey)) {
+              if (cell?.dataset.blockId) {
+                setSelection({ kind: "block", blockId: cell.dataset.blockId });
+              }
+              return;
+            }
+
             if (cell?.dataset.blockId) {
+              ev.preventDefault();
+              ev.stopPropagation();
               setSelection({ kind: "block", blockId: cell.dataset.blockId });
             }
-            return;
-          }
-
-          if (cell?.dataset.blockId) {
-            ev.preventDefault();
-            setSelection({ kind: "block", blockId: cell.dataset.blockId });
-          }
-        });
+          },
+          true
+        );
       }
     };
 

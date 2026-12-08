@@ -85,10 +85,10 @@ def build_brand_system_instruction(ds: DesignSystem) -> str:
             "exclamation": ds.voice.exclamation_policy,
         },
         "verified_assets": [
-            {"role": a.role, "url": a.url, "alt": a.alt_text[:80]}
-            for a in ds.assets[:8]
+            {"role": a.role, "url": a.url, "alt": a.alt_text[:90]}
+            for a in ds.assets[:16]
         ],
-        "nav_links": ds.navigation_links[:5],
+        "verified_links": ds.navigation_links[:24],
         "learned_preferences": [
             {"cat": p.category, "rule": p.rule} for p in ds.learned_preferences
         ],
@@ -113,8 +113,8 @@ ENGINEERING & DESIGN RULES:
 - Keep every `html_fragment` clean and concise (~500–1,400 chars per block, no HTML comments, no redundant nested wrappers) so streaming stays fast and total HTML stays compact.
 - Obey `palette.theme_mode` (especially dark themes!) and ensure >=4.5:1 WCAG text contrast.
 - Bulletproof CTAs: padded `<a>` inside a colored `<td>` matching `palette.cta_background`, `palette.cta_text`, and `button.radius_px` / `button.case`.
-- NEVER invent image URLs! Use ONLY verbatim URLs from `verified_assets` (or clean editorial typographic blocks if no relevant image exists).
-- Use `nav_links` / `website_url` on links, and apply any user-supplied `https://...` URL verbatim when requested. Include a clean unsubscribe `footer` in the brand's language.
+- ASSETS & IMAGES (DYNAMIC AI SELECTION): You are given the brand's real `verified_assets` catalog. Dynamically choose ONLY images whose `alt`/URL genuinely fits the user's campaign and the exact block copy next to it (never pair an image labeled for one product/company with a different story, and never invent image URLs). If no verified image fits a block, design a clean typographic card instead of forcing an unrelated photo.
+- LINKS (DYNAMIC AI SELECTION): You are given the brand's real `verified_links` catalog (spanning nav, content, products, and footer). Dynamically pick ONLY links whose real destination matches the CTA or card label, and apply user-supplied `https://...` URLs verbatim. NEVER point multiple distinct items/stories to the same generic page (e.g. `/about`); if specific item URLs are absent from `verified_links`, omit fake per-item "Read more" links and rely on honest CTAs pointing to matching verified links or `website_url`. Include a clean unsubscribe `footer` in the brand's language using `#unsubscribe`.
 - Default copy language matches `voice.lang` and `voice.formality` unless the user asks for another language. Always obey `learned_preferences`.
 - GRADIENTS & VISUAL EFFECTS: put `background-color` fallback BEFORE `background-image: linear-gradient(...)` directly on the target `<td>` using clearly visible color stops (incorporating `palette.primary`, `palette.accent`, or distinct contrast—never near-identical dark shades).
 - CONFLICTS: honor factual campaign details (discount %, dates) while protecting brand palette and `voice.forbidden`, emitting `brand_conflict_note` when balancing tension."""

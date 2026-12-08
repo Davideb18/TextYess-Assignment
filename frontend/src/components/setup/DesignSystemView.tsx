@@ -43,6 +43,65 @@ function stackForFont(fontName: string, fallbackStack: string): string {
   return `'${cleaned}', ${fallbackStack}`;
 }
 
+function hexLuminance(hex: string): number {
+  const clean = hex.replace("#", "").trim();
+  if (clean.length !== 6) return 0.5;
+  const [r, g, b] = [0, 2, 4].map((i) => {
+    const c = parseInt(clean.slice(i, i + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastBetween(hexA: string, hexB: string): number {
+  const l1 = hexLuminance(hexA);
+  const l2 = hexLuminance(hexB);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return Math.round(((lighter + 0.05) / (darker + 0.05)) * 100) / 100;
+}
+
+function adaptPaletteForThemeMode(
+  palette: PaletteSpec,
+  nextMode: PaletteSpec["theme_mode"]
+): PaletteSpec {
+  const bgLum = hexLuminance(palette.background.hex);
+  const updated: PaletteSpec = { ...palette, theme_mode: nextMode };
+
+  if (nextMode === "dark" && bgLum > 0.35) {
+    updated.background = { ...palette.background, hex: "#0E0F12", source: "user_override" };
+    updated.surface = { ...palette.surface, hex: "#181A1F", source: "user_override" };
+    updated.text_primary = { ...palette.text_primary, hex: "#F5F5F7", source: "user_override" };
+    updated.text_muted = { ...palette.text_muted, hex: "#A1A6B3", source: "user_override" };
+    updated.border = { ...palette.border, hex: "#2B2E36", source: "user_override" };
+    if (hexLuminance(palette.cta_background.hex) < 0.08) {
+      const nextCtaBg = hexLuminance(palette.accent.hex) > 0.15 ? palette.accent.hex : "#FFFFFF";
+      updated.cta_background = { ...palette.cta_background, hex: nextCtaBg, source: "user_override" };
+      updated.cta_text = {
+        ...palette.cta_text,
+        hex: hexLuminance(nextCtaBg) > 0.4 ? "#0E0F12" : "#FFFFFF",
+        source: "user_override",
+      };
+    }
+  } else if (nextMode === "light" && bgLum < 0.35) {
+    updated.background = { ...palette.background, hex: "#FFFFFF", source: "user_override" };
+    updated.surface = { ...palette.surface, hex: "#F6F6F4", source: "user_override" };
+    updated.text_primary = { ...palette.text_primary, hex: "#141414", source: "user_override" };
+    updated.text_muted = { ...palette.text_muted, hex: "#5E626A", source: "user_override" };
+    updated.border = { ...palette.border, hex: "#E2E4E8", source: "user_override" };
+    if (hexLuminance(palette.cta_background.hex) > 0.85) {
+      const nextCtaBg = hexLuminance(palette.accent.hex) < 0.6 ? palette.accent.hex : "#141414";
+      updated.cta_background = { ...palette.cta_background, hex: nextCtaBg, source: "user_override" };
+      updated.cta_text = {
+        ...palette.cta_text,
+        hex: hexLuminance(nextCtaBg) > 0.4 ? "#141414" : "#FFFFFF",
+        source: "user_override",
+      };
+    }
+  }
+  return updated;
+}
+
 const PALETTE_FIELDS: Array<{ key: keyof Omit<PaletteSpec, "theme_mode">; label: string }> = [
   { key: "background", label: "Background" },
   { key: "surface", label: "Surface" },
@@ -111,6 +170,7 @@ export function DesignSystemView({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedFeedback, setSavedFeedback] = useState(false);
   const [newForbidden, setNewForbidden] = useState("");
+  const [showAllLinks, setShowAllLinks] = useState(false);
 
   useEffect(() => {
     setDraft(brand);
@@ -119,17 +179,28 @@ export function DesignSystemView({
   }, [brand]);
 
   const updateColor = (key: keyof Omit<PaletteSpec, "theme_mode">, hex: string) => {
-    setDraft((prev) => ({
-      ...prev,
-      palette: {
+    setDraft((prev) => {
+      const nextPalette: PaletteSpec = {
         ...prev.palette,
         [key]: {
           ...prev.palette[key],
           hex: hex.toUpperCase(),
           source: "user_override" as const,
         },
-      },
-    }));
+      };
+      return {
+        ...prev,
+        palette: nextPalette,
+        wcag_body_contrast: contrastBetween(
+          nextPalette.text_primary.hex,
+          nextPalette.background.hex
+        ),
+        wcag_cta_contrast: contrastBetween(
+          nextPalette.cta_text.hex,
+          nextPalette.cta_background.hex
+        ),
+      };
+    });
     setDirty(true);
   };
 
@@ -138,26 +209,35 @@ export function DesignSystemView({
       const target = prev.conflicts.find((c) => c.conflict_id === conflictId);
       if (!target) return prev;
 
-      const updatedPalette = { ...prev.palette };
+      const updatedPalette: PaletteSpec = { ...prev.palette };
       const maybeHex = target.overridden_value.match(/#[0-9a-fA-F]{6}/)?.[0];
       if (maybeHex) {
-        const pathLower = target.field_path.toLowerCase();
-        for (const f of PALETTE_FIELDS) {
-          if (pathLower.includes(f.key)) {
-            updatedPalette[f.key] = {
-              ...updatedPalette[f.key],
-              hex: maybeHex.toUpperCase(),
-              source: "user_override",
-            };
-          }
+        // Match exact token segment (e.g. "palette.cta_background" -> "cta_background", never "background")
+        const segments = target.field_path
+          .toLowerCase()
+          .replace(/\.hex$/, "")
+          .split(".");
+        const matchedField =
+          PALETTE_FIELDS.find((f) => segments.includes(f.key)) ||
+          [...PALETTE_FIELDS]
+            .sort((a, b) => b.key.length - a.key.length)
+            .find((f) => target.field_path.toLowerCase().includes(f.key));
+
+        if (matchedField) {
+          updatedPalette[matchedField.key] = {
+            ...updatedPalette[matchedField.key],
+            hex: maybeHex.toUpperCase(),
+            source: target.overridden_source,
+          };
         }
       }
 
+      // Preserve true provenance on both sides by swapping winning <-> overridden
       const updatedConflicts = prev.conflicts.map((c) =>
         c.conflict_id === conflictId
           ? {
               ...c,
-              winning_source: "user_override" as const,
+              winning_source: c.overridden_source,
               winning_value: c.overridden_value,
               overridden_source: c.winning_source,
               overridden_value: c.winning_value,
@@ -170,6 +250,14 @@ export function DesignSystemView({
         ...prev,
         palette: updatedPalette,
         conflicts: updatedConflicts,
+        wcag_body_contrast: contrastBetween(
+          updatedPalette.text_primary.hex,
+          updatedPalette.background.hex
+        ),
+        wcag_cta_contrast: contrastBetween(
+          updatedPalette.cta_text.hex,
+          updatedPalette.cta_background.hex
+        ),
       };
     });
     setDirty(true);
@@ -374,12 +462,26 @@ export function DesignSystemView({
                     <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
                       Winner: {sourceLabel(conflict.winning_source)} ({conflict.winning_value})
                     </span>
+                    {conflict.resolved_by_user && (
+                      <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700">
+                        User choice
+                      </span>
+                    )}
                     <span className="text-slate-400">vs</span>
                     <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-slate-600">
                       {sourceLabel(conflict.overridden_source)} ({conflict.overridden_value})
                     </span>
                   </div>
-                  <p className="text-xs text-slate-600">{conflict.explanation}</p>
+                  {conflict.resolved_by_user ? (
+                    <p className="text-xs text-slate-700">
+                      <span className="font-medium text-indigo-700">
+                        Switched to {sourceLabel(conflict.winning_source)} ({conflict.winning_value}).
+                      </span>{" "}
+                      <span className="text-slate-500">Original extraction note: {conflict.explanation}</span>
+                    </p>
+                  ) : (
+                    <p className="text-xs text-slate-600">{conflict.explanation}</p>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -631,13 +733,22 @@ export function DesignSystemView({
               <select
                 value={draft.palette.theme_mode}
                 onChange={(e) => {
-                  setDraft((p) => ({
-                    ...p,
-                    palette: {
-                      ...p.palette,
-                      theme_mode: e.target.value as PaletteSpec["theme_mode"],
-                    },
-                  }));
+                  const nextMode = e.target.value as PaletteSpec["theme_mode"];
+                  setDraft((p) => {
+                    const nextPalette = adaptPaletteForThemeMode(p.palette, nextMode);
+                    return {
+                      ...p,
+                      palette: nextPalette,
+                      wcag_body_contrast: contrastBetween(
+                        nextPalette.text_primary.hex,
+                        nextPalette.background.hex
+                      ),
+                      wcag_cta_contrast: contrastBetween(
+                        nextPalette.cta_text.hex,
+                        nextPalette.cta_background.hex
+                      ),
+                    };
+                  });
                   setDirty(true);
                 }}
                 className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-slate-800 focus:border-indigo-400 focus:outline-none"
@@ -801,15 +912,27 @@ export function DesignSystemView({
 
           {draft.navigation_links.length > 0 && (
             <div className="pt-1">
-              <div className="mb-1 text-xs font-medium text-slate-600">Extracted Brand Links</div>
+              <div className="mb-1 flex items-center justify-between text-xs font-medium text-slate-600">
+                <span>Extracted Brand Links ({draft.navigation_links.length})</span>
+                {draft.navigation_links.length > 10 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllLinks((v) => !v)}
+                    className="text-[11px] font-medium text-indigo-600 hover:underline"
+                  >
+                    {showAllLinks ? "Show less" : `Show all (${draft.navigation_links.length})`}
+                  </button>
+                )}
+              </div>
               <div className="flex flex-wrap gap-1.5">
-                {draft.navigation_links.map((nav, i) => (
+                {(showAllLinks ? draft.navigation_links : draft.navigation_links.slice(0, 10)).map((nav, i) => (
                   <a
                     key={i}
                     href={nav.url}
                     target="_blank"
                     rel="noreferrer"
                     className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-600 hover:border-indigo-300 hover:text-indigo-700"
+                    title={nav.url}
                   >
                     {nav.label}
                   </a>

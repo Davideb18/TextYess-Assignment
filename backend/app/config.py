@@ -42,11 +42,11 @@ class Settings(BaseSettings):
     # - Brand Setup: Gemini 3.5 Flash-Lite (1M ctx, fast multimodal DOM+screenshot+PDF JSON)
     # - Studio Create: Claude Sonnet 5.5 (top editorial copy + clean email-safe HTML craft)
     # - Studio Patch: Claude Haiku 5.5 (ultra-fast 2-4s surgical diffs, 20x cheaper)
-    # - Visual Render QA: Claude Haiku 5.5 (fast cheap vision audit)
+    # - Visual Render QA: Gemini 3.5 Flash-Lite (cross-family vision QA auditing Claude emails)
     openrouter_brand_model: str = "google/gemini-3.5-flash-lite"
     openrouter_create_model: str = "anthropic/claude-sonnet-5.5"
     openrouter_patch_model: str = "anthropic/claude-haiku-5.5"
-    openrouter_qa_model: str = "anthropic/claude-haiku-5.5"
+    openrouter_qa_model: str = "google/gemini-3.5-flash-lite"
 
     host: str = "127.0.0.1"
     port: int = 8000

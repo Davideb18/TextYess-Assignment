@@ -44,8 +44,8 @@ TASK_FAILOVER_CHAINS: dict[TaskKind, tuple[str, ...]] = {
         "anthropic/claude-sonnet-5.5",
     ),
     "qa": (
-        "anthropic/claude-haiku-5.5",
         "google/gemini-3.5-flash-lite",
+        "anthropic/claude-haiku-5.5",
         "openai/gpt-6-luna",
     ),
 }
@@ -208,7 +208,7 @@ class OpenRouterClient:
         if response_format is not None:
             payload["response_format"] = response_format
         if reasoning_effort is not None:
-            payload["reasoning"] = {"effort": reasoning_effort}
+            payload["reasoning"] = {"effort": reasoning_effort, "exclude": False}
         if plugins:
             payload["plugins"] = plugins
 
@@ -272,7 +272,7 @@ class OpenRouterClient:
             "usage": {"include": True},
         }
         if reasoning_effort is not None:
-            payload["reasoning"] = {"effort": reasoning_effort}
+            payload["reasoning"] = {"effort": reasoning_effort, "exclude": False}
 
         http_timeout = httpx.Timeout(
             connect=10.0,

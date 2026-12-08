@@ -140,7 +140,8 @@ def sanitize_and_harden_block(
                 el["href"] = ds.website_url
             elif href == "#":
                 text_lower = el.get_text(" ", strip=True).lower()
-                if "unsub" not in text_lower and "disiscriv" not in text_lower:
+                unsub_markers = ("unsub", "disiscriv", "désinscr", "desinscr", "abmeld", "baja", "cancelar")
+                if not any(m in text_lower for m in unsub_markers):
                     el["href"] = ds.website_url
             el["target"] = "_blank"
             el["rel"] = "noopener noreferrer"
@@ -401,8 +402,11 @@ def compile_email_document(
             )
         )
 
-    # Voice guardrail checks (deterministic)
-    visible_text = BeautifulSoup(compiled_html, "lxml").get_text(" ", strip=True)
+    # Voice guardrail checks (deterministic, excluding CSS rules inside <style>)
+    qa_soup = BeautifulSoup(compiled_html, "lxml")
+    for s_tag in qa_soup(["style", "script"]):
+        s_tag.decompose()
+    visible_text = qa_soup.get_text(" ", strip=True)
     if ds.voice.exclamation_policy == "never" and ("!" in envelope.subject_line or "!!" in visible_text):
         all_issues.append(
             QAIssue(
