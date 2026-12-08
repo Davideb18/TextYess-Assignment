@@ -153,7 +153,15 @@ export function SetupScreen({
         <aside className="space-y-3 lg:col-span-3">
           <button
             type="button"
-            onClick={() => setShowNewForm(true)}
+            onClick={() => {
+              if (!extracting) {
+                setError(null);
+                setStages([]);
+                setProgressPct(0);
+                setElapsedSec(0);
+              }
+              setShowNewForm(true);
+            }}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-indigo-700"
           >
             <Plus className="h-4 w-4" />
@@ -178,6 +186,12 @@ export function SetupScreen({
                   <div
                     key={b.brand_id}
                     onClick={() => {
+                      if (!extracting) {
+                        setError(null);
+                        setStages([]);
+                        setProgressPct(0);
+                        setElapsedSec(0);
+                      }
                       setShowNewForm(false);
                       onSelectBrand(b);
                     }}
@@ -382,14 +396,13 @@ export function SetupScreen({
                 )}
 
                 <div className="flex items-center justify-between pt-1">
-                  {selectedBrand ? (
+                  {selectedBrand && !extracting ? (
                     <button
                       type="button"
                       onClick={() => setShowNewForm(false)}
-                      disabled={extracting}
                       className="text-xs font-medium text-slate-500 hover:text-slate-800"
                     >
-                      Cancel
+                      Back to saved brand
                     </button>
                   ) : (
                     <span className="text-xs text-slate-400">
@@ -420,6 +433,7 @@ export function SetupScreen({
             </div>
           ) : (
             <DesignSystemView
+              key={selectedBrand.brand_id}
               brand={selectedBrand}
               onSave={(patch) => onSaveBrand(selectedBrand.brand_id, patch)}
               onDeletePreference={(prefId) =>

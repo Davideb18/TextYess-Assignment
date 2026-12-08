@@ -44,10 +44,10 @@ CRITICAL RULES:
   4. `live_website` (live catalog imagery, current navigation, and default storefront styling)
 - WHENEVER two sources meaningfully disagree (for example: primary color, accent color, font family, button radius, or tone rules between a PDF guideline and the live website), you MUST:
   a) Select the value from the higher-precedence source in the Design System token.
-  b) Record the disagreement explicitly inside `conflicts` with clear `winning_source`, `winning_value`, `overridden_source`, `overridden_value`, and a concise human explanation.
+  b) Record the disagreement explicitly inside `conflicts` using exact schema paths (`palette.background`, `palette.primary`, `palette.cta_background`, `button_style.border_radius_px`, `typography.base_size_px`, `typography.heading_font`, etc.) with clear `winning_source`, `winning_value`, `overridden_source`, `overridden_value`, and a concise human explanation.
 - Respect dark themes faithfully: if the brand storefront is dark-themed (e.g., black or deep charcoal canvas), set `palette.theme_mode = "dark"` and ensure `text_primary` and `cta_text` achieve readable WCAG contrast (>= 4.5:1 for body text).
 - Detect the brand's native `voice.primary_language` (ISO-639-1 code such as "it", "en", "fr", "es", "de") and `voice.formality` ("informal_tu", "formal_lei_vous", or "neutral") directly from the brand's actual copy.
-- LANGUAGE CONSISTENCY: Write ALL descriptive text fields (`brand_summary`, `layout.visual_style_summary`, `voice.persona_summary`, `voice.tone_pillars`, `voice.forbidden_patterns`, `confidence_notes`, and `suggested_prompts`) consistently in ONE language: the brand's detected `voice.primary_language` (for example, 100% Italian for Italian brands, 100% English for English brands). Never mix English sentences with Italian bullet points.
+- LANGUAGE CONSISTENCY: Write ALL descriptive text fields (`brand_summary`, `palette.*.usage_note`, `layout.visual_style_summary`, `voice.persona_summary`, `voice.tone_pillars`, `voice.forbidden_patterns`, `conflicts[].explanation`, `confidence_notes`, and `suggested_prompts`) consistently in ONE language: the brand's detected `voice.primary_language` (for example, 100% Italian for Italian brands even if an uploaded PDF guideline is written in English, 100% English for English brands). Never mix English sentences with Italian bullet points.
 - Extract authentic `real_copy_examples` verbatim from the brand's copy and concrete `forbidden_patterns` that protect the brand voice (for instance, avoiding spammy exclamation marks or hype urgency on calm editorial/luxury brands).
 - Provide 3 realistic, brand-specific `suggested_prompts` (in the brand's primary language) that a marketer for this exact brand would ask in an email studio.
 - If the website has very little information and no documents were supplied, mark `confidence_level = "low"`, explain gaps honestly in `confidence_notes`, and set inferred token sources to `"inferred"`.
@@ -337,20 +337,34 @@ async def synthesize_design_system(
 
     body_contrast = contrast_ratio(draft.palette.text_primary.hex, draft.palette.background.hex)
     cta_contrast = contrast_ratio(draft.palette.cta_text.hex, draft.palette.cta_background.hex)
-    if cta_contrast < 3.0:
-        fixed_cta_text = pick_readable_text_color(draft.palette.cta_background.hex)
+    if cta_contrast < 4.5:
+        fixed_cta_text = next(
+            (
+                cand
+                for cand in (
+                    draft.palette.primary.hex,
+                    draft.palette.text_primary.hex,
+                    pick_readable_text_color(draft.palette.cta_background.hex),
+                )
+                if contrast_ratio(cand, draft.palette.cta_background.hex) >= 4.5
+            ),
+            pick_readable_text_color(draft.palette.cta_background.hex),
+        )
         warnings.append(
             f"Adjusted CTA text from {draft.palette.cta_text.hex} to {fixed_cta_text} "
-            f"for WCAG readability on {draft.palette.cta_background.hex}."
+            f"for WCAG AA readability on {draft.palette.cta_background.hex}."
         )
         draft.palette.cta_text.hex = normalize_hex(fixed_cta_text)
         cta_contrast = contrast_ratio(draft.palette.cta_text.hex, draft.palette.cta_background.hex)
 
     if body_contrast < 4.5:
+        fixed_body_text = pick_readable_text_color(draft.palette.background.hex)
         warnings.append(
-            f"Extracted body text ({draft.palette.text_primary.hex}) on background ({draft.palette.background.hex}) "
-            f"has contrast ratio {body_contrast}:1 (below WCAG AA 4.5:1); verify in Design System editor."
+            f"Adjusted body text from {draft.palette.text_primary.hex} to {fixed_body_text} "
+            f"for WCAG AA readability on {draft.palette.background.hex} (was {body_contrast}:1)."
         )
+        draft.palette.text_primary.hex = normalize_hex(fixed_body_text)
+        body_contrast = contrast_ratio(draft.palette.text_primary.hex, draft.palette.background.hex)
 
     assets: list[BrandAsset] = [doc.asset for doc in documents if doc.asset is not None]
     assets.extend(harvest.assets)

@@ -85,7 +85,12 @@ def build_brand_system_instruction(ds: DesignSystem) -> str:
             "exclamation": ds.voice.exclamation_policy,
         },
         "verified_assets": [
-            {"role": a.role, "url": a.url, "alt": a.alt_text[:90]}
+            {
+                "role": a.role,
+                "url": a.url,
+                "alt": a.alt_text[:90],
+                **({"tone": a.visual_tone} if a.visual_tone else {}),
+            }
             for a in ds.assets[:16]
         ],
         "verified_links": ds.navigation_links[:24],
@@ -112,8 +117,9 @@ ENGINEERING & DESIGN RULES:
 - Email-client-safe HTML: nested `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">`, `<tr>`, `<td>`, 100% inline `style="..."` CSS. Use `<td class="stack-col" width="50%" valign="top">` for 2-column rows. Never use CSS Grid, Flexbox columns, or `<script>`.
 - Keep every `html_fragment` clean and concise (~500–1,400 chars per block, no HTML comments, no redundant nested wrappers) so streaming stays fast and total HTML stays compact.
 - Obey `palette.theme_mode` (especially dark themes!) and ensure >=4.5:1 WCAG text contrast.
-- Bulletproof CTAs: padded `<a>` inside a colored `<td>` matching `palette.cta_background`, `palette.cta_text`, and `button.radius_px` / `button.case`.
+- Bulletproof CTAs: padded `<a>` inside a colored `<td>` matching `palette.cta_background`, `palette.cta_text`, and `button.radius_px` / `button.case`. If `palette.cta_background` has low contrast against `palette.background` (e.g. white button on light canvas), add an explicit `border:1.5px solid <cta_text>` so the button boundary remains crisp.
 - ASSETS & IMAGES (DYNAMIC AI SELECTION): You are given the brand's real `verified_assets` catalog. Dynamically choose ONLY images whose `alt`/URL genuinely fits the user's campaign and the exact block copy next to it (never pair an image labeled for one product/company with a different story, and never invent image URLs). If no verified image fits a block, design a clean typographic card instead of forcing an unrelated photo.
+- LOGOS & HEADER CONTRAST: Inspect `tone` on `role="logo"` entries in `verified_assets`. NEVER place a `"dark_on_transparent"` logo directly on a dark cell or a `"light_on_transparent"` logo directly on a light cell; instead either render a crisp typographic brand wordmark in `palette.text_primary` or place the logo inside a subtle contrasting pill/bar (`#F8FAFC` for dark-ink logos, `#141414` for light-ink logos).
 - LINKS (DYNAMIC AI SELECTION): You are given the brand's real `verified_links` catalog (spanning nav, content, products, and footer). Dynamically pick ONLY links whose real destination matches the CTA or card label, and apply user-supplied `https://...` URLs verbatim. NEVER point multiple distinct items/stories to the same generic page (e.g. `/about`); if specific item URLs are absent from `verified_links`, omit fake per-item "Read more" links and rely on honest CTAs pointing to matching verified links or `website_url`. Include a clean unsubscribe `footer` in the brand's language using `#unsubscribe`.
 - Default copy language matches `voice.lang` and `voice.formality` unless the user asks for another language. Always obey `learned_preferences`.
 - GRADIENTS & VISUAL EFFECTS: put `background-color` fallback BEFORE `background-image: linear-gradient(...)` directly on the target `<td>` using clearly visible color stops (incorporating `palette.primary`, `palette.accent`, or distinct contrast—never near-identical dark shades).
@@ -262,10 +268,26 @@ def _build_fallback_footer_block(ds: DesignSystem) -> EmailBlock:
     """Deterministic on-brand footer appended only if a mid-stream drop ended before footer arrived."""
     lang = (ds.voice.primary_language or "en").lower()
     unsub_label = (
-        "Disiscriviti" if lang == "it" else "Se désinscrire" if lang == "fr" else "Abmelden" if lang == "de" else "Unsubscribe"
+        "Disiscriviti"
+        if lang == "it"
+        else "Se désinscrire"
+        if lang == "fr"
+        else "Abmelden"
+        if lang == "de"
+        else "Darse de baja"
+        if lang == "es"
+        else "Unsubscribe"
     )
     visit_label = (
-        "Visita il sito" if lang == "it" else "Visiter le site" if lang == "fr" else "Website besuchen" if lang == "de" else "Visit website"
+        "Visita il sito"
+        if lang == "it"
+        else "Visiter le site"
+        if lang == "fr"
+        else "Website besuchen"
+        if lang == "de"
+        else "Visitar el sitio"
+        if lang == "es"
+        else "Visit website"
     )
     return EmailBlock(
         block_id="footer-brand",
@@ -299,6 +321,7 @@ async def stream_studio_turn(
     model_override: str | None = None,
     target_block_id: str | None = None,
     target_block_ids: list[str] | None = None,
+    base_version: int | None = None,
     client: OpenRouterClient | None = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Stream a single Studio conversation turn as typed (event_name, payload) tuples."""
@@ -319,7 +342,12 @@ async def stream_studio_turn(
         return
 
     history = db.list_messages(session_id)
-    current_doc = db.get_email_version(session_id)
+    current_doc = (
+        db.get_email_version(session_id, version=base_version)
+        if base_version is not None
+        else None
+    ) or db.get_email_version(session_id)
+    existing_versions = db.list_email_versions(session_id)
     mode: Literal["create", "patch"] = "create" if current_doc is None else "patch"
     is_auto = not model_override or model_override == "auto"
 
@@ -375,7 +403,7 @@ async def stream_studio_turn(
     working_blocks = (
         [b.model_copy(deep=True) for b in current_doc.blocks] if current_doc else []
     )
-    next_version = (current_doc.version + 1) if current_doc else 1
+    next_version = (max(existing_versions) + 1) if existing_versions else 1
 
     thought_chunks: list[str] = []
     ops_applied: list[str] = []

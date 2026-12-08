@@ -91,6 +91,7 @@ export interface BrandAsset {
   alt_text: string;
   width: number | null;
   height: number | null;
+  visual_tone?: "dark_on_transparent" | "light_on_transparent" | "opaque_or_mixed" | null;
   source: SourceType;
   verified: boolean;
 }

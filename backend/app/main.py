@@ -64,7 +64,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # Serve production React build when present so `./run.sh` runs on one port
     dist_dir = Path(settings.frontend_dist_dir)
     if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
-        assets_dir = dist_dir / "assets"
+        dist_resolved = dist_dir.resolve()
+        assets_dir = dist_resolved / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
 
@@ -72,10 +73,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
         def serve_spa(full_path: str) -> FileResponse:
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API route not found.")
-            candidate = dist_dir / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(candidate)
-            return FileResponse(dist_dir / "index.html")
+            if full_path:
+                try:
+                    candidate = (dist_resolved / full_path).resolve()
+                except (OSError, ValueError):
+                    candidate = None
+                if (
+                    candidate is not None
+                    and candidate.is_relative_to(dist_resolved)
+                    and candidate.is_file()
+                ):
+                    return FileResponse(candidate)
+            return FileResponse(dist_resolved / "index.html")
 
     return app
 

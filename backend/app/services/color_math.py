@@ -1,13 +1,24 @@
-"""Deterministic WCAG 2.1 color contrast and RGB/HEX conversion utilities."""
+"""Deterministic WCAG 2.1 color contrast, RGB/HEX conversion, and logo alpha-luminance utilities."""
 
 from __future__ import annotations
 
+import io
 import re
 
-from app.schemas.design_system import normalize_hex
+from PIL import Image
+
+from app.schemas.design_system import AssetVisualTone, normalize_hex
 
 RGB_RE = re.compile(
     r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9.]+))?\s*\)"
+)
+SVG_COLOR_ATTR_RE = re.compile(
+    r"""(?:fill|stroke|stop-color)\s*[:=]\s*["']?\s*(rgba?\([^)"']+\)|#[0-9a-fA-F]{3,6}\b|(?:white|black)\b)""",
+    re.IGNORECASE,
+)
+SVG_DRAWABLE_SHAPE_RE = re.compile(
+    r"<(?:path|polygon|polyline|rect|circle|ellipse|line|text|use)\b",
+    re.IGNORECASE,
 )
 
 
@@ -64,3 +75,90 @@ def pick_readable_text_color(bg_hex: str, light_choice: str = "#FFFFFF", dark_ch
         if contrast_ratio(light_choice, bg_hex) >= contrast_ratio(dark_choice, bg_hex)
         else dark_choice
     )
+
+
+def classify_logo_bytes(raw_bytes: bytes, hint: str = "") -> AssetVisualTone | None:
+    """Classify a logo image's foreground ink vs. alpha transparency without brand hardcoding.
+
+    Inspects raw raster pixels (via Pillow RGBA) or SVG paint attributes to detect:
+    - ``dark_on_transparent``: dark foreground pixels on a transparent canvas (invisible on dark headers)
+    - ``light_on_transparent``: white/light foreground pixels on a transparent canvas (invisible on light headers)
+    - ``opaque_or_mixed``: opaque backdrop or mid-luminance / multicolor mark safe on its own canvas
+    """
+    if not raw_bytes:
+        return None
+
+    head = raw_bytes[:512].lstrip()
+    is_svg = (
+        hint.lower().split("?")[0].endswith(".svg")
+        or head.startswith(b"<svg")
+        or (head.startswith(b"<?xml") and b"<svg" in raw_bytes[:2048].lower())
+    )
+    if is_svg:
+        text = raw_bytes[:32768].decode("utf-8", errors="ignore")
+        lums: list[float] = []
+        for raw_c in SVG_COLOR_ATTR_RE.findall(text):
+            low = raw_c.strip().lower()
+            hx = (
+                "#FFFFFF"
+                if low == "white"
+                else "#000000"
+                if low == "black"
+                else rgb_string_to_hex(raw_c)
+            )
+            if hx:
+                lums.append(relative_luminance(hx))
+        if not lums:
+            # Unstyled SVG shapes default to black (#000000) fill on a transparent canvas
+            return "dark_on_transparent" if SVG_DRAWABLE_SHAPE_RE.search(text) else None
+        avg_lum = sum(lums) / len(lums)
+        if avg_lum < 0.22:
+            return "dark_on_transparent"
+        if avg_lum > 0.72:
+            return "light_on_transparent"
+        return "opaque_or_mixed"
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            rgba = opened.convert("RGBA")
+            rgba.thumbnail((160, 160), Image.Resampling.BILINEAR)
+            raw_rgba = rgba.tobytes()
+    except Exception:
+        return None
+
+    pixel_count = len(raw_rgba) // 4
+    if pixel_count <= 0:
+        return None
+
+    transparent_count = 0
+    weighted_lum = 0.0
+    total_weight = 0.0
+    for idx in range(0, pixel_count * 4, 4):
+        a = raw_rgba[idx + 3]
+        if a < 128:
+            transparent_count += 1
+        if a < 64:
+            continue
+        r = raw_rgba[idx]
+        g = raw_rgba[idx + 1]
+        b = raw_rgba[idx + 2]
+        weight = a / 255.0
+        # Fast sRGB relative luminance per visible foreground pixel
+        sr = (r / 255.0) / 12.92 if r <= 10 else (((r / 255.0) + 0.055) / 1.055) ** 2.4
+        sg = (g / 255.0) / 12.92 if g <= 10 else (((g / 255.0) + 0.055) / 1.055) ** 2.4
+        sb = (b / 255.0) / 12.92 if b <= 10 else (((b / 255.0) + 0.055) / 1.055) ** 2.4
+        weighted_lum += (0.2126 * sr + 0.7152 * sg + 0.0722 * sb) * weight
+        total_weight += weight
+
+    if (transparent_count / pixel_count) < 0.12:
+        return "opaque_or_mixed"
+
+    if total_weight <= 0:
+        return None
+
+    mean_lum = weighted_lum / total_weight
+    if mean_lum < 0.22:
+        return "dark_on_transparent"
+    if mean_lum > 0.72:
+        return "light_on_transparent"
+    return "opaque_or_mixed"

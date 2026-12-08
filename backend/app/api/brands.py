@@ -236,7 +236,11 @@ def delete_brand_preference(
 def serve_uploaded_asset(filename: str) -> FileResponse:
     if "/" in filename or "\\" in filename or ".." in filename:
         raise HTTPException(status_code=400, detail="Invalid filename.")
-    target = Path(settings.uploads_dir) / filename
-    if not target.is_file():
+    uploads_root = Path(settings.uploads_dir).resolve()
+    try:
+        target = (uploads_root / filename).resolve()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid filename.") from exc
+    if not target.is_relative_to(uploads_root) or not target.is_file():
         raise HTTPException(status_code=404, detail="Asset not found.")
     return FileResponse(target)

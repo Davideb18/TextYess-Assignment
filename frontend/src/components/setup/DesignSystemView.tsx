@@ -35,17 +35,100 @@ const FONT_PRESETS: Array<{ label: string; name: string; stack: string }> = [
   { label: "Courier New (Tech Monospace)", name: "Courier New", stack: "'Courier New', Courier, monospace" },
 ];
 
+function cleanPrimaryFontFamily(fontName: string): string {
+  return (fontName || "").split(",")[0].replace(/["']/g, "").trim();
+}
+
 function stackForFont(fontName: string, fallbackStack: string): string {
-  const preset = FONT_PRESETS.find((p) => p.name.toLowerCase() === fontName.trim().toLowerCase());
+  const primary = cleanPrimaryFontFamily(fontName);
+  if (!primary) return fallbackStack;
+  const preset = FONT_PRESETS.find((p) => p.name.toLowerCase() === primary.toLowerCase());
   if (preset) return preset.stack;
-  const cleaned = fontName.trim();
-  if (!cleaned) return fallbackStack;
-  return `'${cleaned}', ${fallbackStack}`;
+  if (["sans-serif", "serif", "monospace", "system-ui"].includes(primary.toLowerCase())) {
+    return fallbackStack;
+  }
+  return `'${primary}', ${fallbackStack}`;
+}
+
+const SOURCE_PRECEDENCE_RANK: Record<SourceType, number> = {
+  user_override: 100,
+  brand_guideline_pdf: 80,
+  past_email_html: 60,
+  uploaded_image: 50,
+  live_website: 40,
+  inferred: 10,
+};
+
+const NAMED_CSS_COLORS: Record<string, string> = {
+  white: "#FFFFFF",
+  black: "#000000",
+  navy: "#000080",
+  charcoal: "#313332",
+  ivory: "#FFFFF0",
+  cream: "#FAF7F2",
+  gray: "#808080",
+  grey: "#808080",
+  red: "#DC2626",
+  blue: "#2563EB",
+};
+
+function expandHexIfValid(raw: string): string | null {
+  const cleaned = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(cleaned)) return cleaned.toUpperCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(cleaned)) {
+    const [, r, g, b] = cleaned;
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+  }
+  return null;
+}
+
+function resolveCssColorForPalette(rawVal: string, fallbackBgHex: string): string | null {
+  const trimmed = (rawVal || "").trim();
+  if (!trimmed) return null;
+
+  const hex6 = trimmed.match(/#[0-9a-fA-F]{6}\b/)?.[0];
+  if (hex6) return hex6.toUpperCase();
+
+  const hex3 = trimmed.match(/#[0-9a-fA-F]{3}\b/)?.[0];
+  if (hex3) return expandHexIfValid(hex3);
+
+  const rgbMatch = trimmed.match(
+    /rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9.]+))?\s*\)/i
+  );
+  if (rgbMatch) {
+    const alpha = rgbMatch[4] !== undefined ? parseFloat(rgbMatch[4]) : 1;
+    if (alpha < 0.15) return fallbackBgHex.toUpperCase();
+    const clamp = (n: number) => Math.max(0, Math.min(255, n));
+    const [r, g, b] = [
+      clamp(parseInt(rgbMatch[1], 10)),
+      clamp(parseInt(rgbMatch[2], 10)),
+      clamp(parseInt(rgbMatch[3], 10)),
+    ];
+    return `#${[r, g, b].map((c) => c.toString(16).padStart(2, "0")).join("")}`.toUpperCase();
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.includes("transparent") ||
+    lower.includes("ghost") ||
+    lower.includes("outline") ||
+    lower === "none"
+  ) {
+    return fallbackBgHex.toUpperCase();
+  }
+
+  for (const [name, hex] of Object.entries(NAMED_CSS_COLORS)) {
+    if (new RegExp(`\\b${name}\\b`, "i").test(lower)) {
+      return hex;
+    }
+  }
+  return null;
 }
 
 function hexLuminance(hex: string): number {
-  const clean = hex.replace("#", "").trim();
-  if (clean.length !== 6) return 0.5;
+  const expanded = expandHexIfValid(hex);
+  if (!expanded) return 0.5;
+  const clean = expanded.slice(1);
   const [r, g, b] = [0, 2, 4].map((i) => {
     const c = parseInt(clean.slice(i, i + 2), 16) / 255;
     return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
@@ -61,6 +144,82 @@ function contrastBetween(hexA: string, hexB: string): number {
   return Math.round(((lighter + 0.05) / (darker + 0.05)) * 100) / 100;
 }
 
+function pickReadableColor(bgHex: string, preferredCandidates: string[]): string {
+  const pool = [...preferredCandidates, "#111111", "#FFFFFF", "#000000"];
+  for (const cand of pool) {
+    const valid = cand ? expandHexIfValid(cand) : null;
+    if (valid && contrastBetween(valid, bgHex) >= 4.5) {
+      return valid;
+    }
+  }
+  return contrastBetween("#000000", bgHex) >= contrastBetween("#FFFFFF", bgHex)
+    ? "#000000"
+    : "#FFFFFF";
+}
+
+function enforceReadableContrast(
+  palette: PaletteSpec,
+  changedKey: keyof Omit<PaletteSpec, "theme_mode">,
+  companionSource: SourceType = "user_override"
+): PaletteSpec {
+  const next: PaletteSpec = { ...palette };
+  if (changedKey === "cta_background") {
+    if (contrastBetween(next.cta_text.hex, next.cta_background.hex) < 4.5) {
+      const ctaIsDark = hexLuminance(next.cta_background.hex) < 0.25;
+      const fixed = pickReadableColor(
+        next.cta_background.hex,
+        ctaIsDark
+          ? ["#FFFFFF", "#F5F5F7", next.primary.hex, next.text_primary.hex, "#000000"]
+          : [next.primary.hex, next.text_primary.hex, "#111111", "#000000", "#FFFFFF"]
+      );
+      next.cta_text = { ...next.cta_text, hex: fixed, source: companionSource };
+    }
+  } else if (changedKey === "cta_text") {
+    if (contrastBetween(next.cta_text.hex, next.cta_background.hex) < 4.5) {
+      const fgIsDark = hexLuminance(next.cta_text.hex) < 0.25;
+      const fixedBg = pickReadableColor(
+        next.cta_text.hex,
+        fgIsDark
+          ? [next.background.hex, "#FFFFFF", "#F5F5F7", next.primary.hex]
+          : [next.primary.hex, "#111111", "#000000", next.background.hex]
+      );
+      next.cta_background = { ...next.cta_background, hex: fixedBg, source: companionSource };
+    }
+  } else if (changedKey === "background") {
+    if (contrastBetween(next.text_primary.hex, next.background.hex) < 4.5) {
+      const bgIsDark = hexLuminance(next.background.hex) < 0.25;
+      const fixedPrimary = pickReadableColor(
+        next.background.hex,
+        bgIsDark ? ["#F5F5F7", "#FFFFFF", "#141414"] : ["#141414", "#111111", "#FFFFFF"]
+      );
+      next.text_primary = { ...next.text_primary, hex: fixedPrimary, source: companionSource };
+    }
+    if (contrastBetween(next.text_muted.hex, next.background.hex) < 3.5) {
+      next.text_muted = {
+        ...next.text_muted,
+        hex: hexLuminance(next.background.hex) > 0.35 ? "#5E626A" : "#A1A6B3",
+        source: companionSource,
+      };
+    }
+    if (contrastBetween(next.cta_text.hex, next.cta_background.hex) < 4.5) {
+      const ctaIsDark = hexLuminance(next.cta_background.hex) < 0.25;
+      const fixedCtaText = pickReadableColor(
+        next.cta_background.hex,
+        ctaIsDark
+          ? ["#FFFFFF", "#F5F5F7", next.primary.hex, next.text_primary.hex]
+          : [next.primary.hex, next.text_primary.hex, "#111111", "#FFFFFF"]
+      );
+      next.cta_text = { ...next.cta_text, hex: fixedCtaText, source: companionSource };
+    }
+  } else if (changedKey === "text_primary") {
+    if (contrastBetween(next.text_primary.hex, next.background.hex) < 4.5) {
+      const fixedBg = pickReadableColor(next.text_primary.hex, ["#FFFFFF", "#0E0F12"]);
+      next.background = { ...next.background, hex: fixedBg, source: companionSource };
+    }
+  }
+  return next;
+}
+
 function adaptPaletteForThemeMode(
   palette: PaletteSpec,
   nextMode: PaletteSpec["theme_mode"]
@@ -74,30 +233,73 @@ function adaptPaletteForThemeMode(
     updated.text_primary = { ...palette.text_primary, hex: "#F5F5F7", source: "user_override" };
     updated.text_muted = { ...palette.text_muted, hex: "#A1A6B3", source: "user_override" };
     updated.border = { ...palette.border, hex: "#2B2E36", source: "user_override" };
-    if (hexLuminance(palette.cta_background.hex) < 0.08) {
-      const nextCtaBg = hexLuminance(palette.accent.hex) > 0.15 ? palette.accent.hex : "#FFFFFF";
+    if (contrastBetween(palette.cta_background.hex, "#0E0F12") < 2.2) {
+      const nextCtaBg =
+        contrastBetween(palette.accent.hex, "#0E0F12") >= 2.5 ? palette.accent.hex : "#FFFFFF";
       updated.cta_background = { ...palette.cta_background, hex: nextCtaBg, source: "user_override" };
-      updated.cta_text = {
-        ...palette.cta_text,
-        hex: hexLuminance(nextCtaBg) > 0.4 ? "#0E0F12" : "#FFFFFF",
-        source: "user_override",
-      };
     }
+    updated.cta_text = {
+      ...palette.cta_text,
+      hex: pickReadableColor(updated.cta_background.hex, [
+        updated.cta_text.hex,
+        "#0E0F12",
+        "#FFFFFF",
+        "#000000",
+      ]),
+      source: "user_override",
+    };
   } else if (nextMode === "light" && bgLum < 0.35) {
     updated.background = { ...palette.background, hex: "#FFFFFF", source: "user_override" };
     updated.surface = { ...palette.surface, hex: "#F6F6F4", source: "user_override" };
     updated.text_primary = { ...palette.text_primary, hex: "#141414", source: "user_override" };
     updated.text_muted = { ...palette.text_muted, hex: "#5E626A", source: "user_override" };
     updated.border = { ...palette.border, hex: "#E2E4E8", source: "user_override" };
-    if (hexLuminance(palette.cta_background.hex) > 0.85) {
-      const nextCtaBg = hexLuminance(palette.accent.hex) < 0.6 ? palette.accent.hex : "#141414";
+    if (contrastBetween(palette.cta_background.hex, "#FFFFFF") < 2.2) {
+      const nextCtaBg =
+        contrastBetween(palette.primary.hex, "#FFFFFF") >= 3.0
+          ? palette.primary.hex
+          : contrastBetween(palette.accent.hex, "#FFFFFF") >= 3.0
+            ? palette.accent.hex
+            : "#141414";
       updated.cta_background = { ...palette.cta_background, hex: nextCtaBg, source: "user_override" };
-      updated.cta_text = {
-        ...palette.cta_text,
-        hex: hexLuminance(nextCtaBg) > 0.4 ? "#141414" : "#FFFFFF",
-        source: "user_override",
-      };
     }
+    updated.cta_text = {
+      ...palette.cta_text,
+      hex: pickReadableColor(updated.cta_background.hex, [
+        updated.cta_text.hex,
+        "#FFFFFF",
+        "#141414",
+        "#000000",
+      ]),
+      source: "user_override",
+    };
+  } else if (nextMode === "mixed") {
+    // Mixed mode pairs a clean reading canvas with a contrasting editorial surface card
+    if (bgLum < 0.35) {
+      updated.surface = { ...palette.surface, hex: "#22252E", source: "user_override" };
+    } else {
+      updated.surface = { ...palette.surface, hex: "#EAE5DC", source: "user_override" };
+    }
+    updated.text_primary = {
+      ...updated.text_primary,
+      hex: pickReadableColor(updated.background.hex, [
+        updated.text_primary.hex,
+        "#141414",
+        "#F5F5F7",
+      ]),
+      source: "user_override",
+    };
+    updated.cta_text = {
+      ...updated.cta_text,
+      hex: pickReadableColor(updated.cta_background.hex, [
+        updated.cta_text.hex,
+        updated.primary.hex,
+        "#FFFFFF",
+        "#141414",
+        "#000000",
+      ]),
+      source: "user_override",
+    };
   }
   return updated;
 }
@@ -135,10 +337,26 @@ function sourceLabel(src: SourceType): string {
 function formalityLabel(lang: string, formality: DesignSystem["voice"]["formality"]): string {
   const code = (lang || "en").toLowerCase();
   if (formality === "informal_tu") {
-    return code === "it" ? "Informale (tu)" : code === "fr" ? "Informel (tu)" : "Casual / Direct";
+    return code === "it"
+      ? "Informale (tu)"
+      : code === "fr"
+        ? "Informel (tu)"
+        : code === "es"
+          ? "Informal (tú)"
+          : code === "de"
+            ? "Informell (du)"
+            : "Casual / Direct";
   }
   if (formality === "formal_lei_vous") {
-    return code === "it" ? "Formale (Lei)" : code === "fr" ? "Formel (vous)" : "Formal";
+    return code === "it"
+      ? "Formale (Lei)"
+      : code === "fr"
+        ? "Formel (vous)"
+        : code === "es"
+          ? "Formal (usted)"
+          : code === "de"
+            ? "Formell (Sie)"
+            : "Formal";
   }
   return "Neutral";
 }
@@ -180,25 +398,29 @@ export function DesignSystemView({
 
   const updateColor = (key: keyof Omit<PaletteSpec, "theme_mode">, hex: string) => {
     setDraft((prev) => {
-      const nextPalette: PaletteSpec = {
+      const normalized = expandHexIfValid(hex);
+      const rawPalette: PaletteSpec = {
         ...prev.palette,
         [key]: {
           ...prev.palette[key],
-          hex: hex.toUpperCase(),
+          hex: normalized ?? hex.toUpperCase(),
           source: "user_override" as const,
         },
       };
+      // Only auto-adapt companion colors when background/cta_background is a complete valid hex
+      const nextPalette =
+        normalized && (key === "background" || key === "cta_background")
+          ? enforceReadableContrast(rawPalette, key, "user_override")
+          : rawPalette;
       return {
         ...prev,
         palette: nextPalette,
-        wcag_body_contrast: contrastBetween(
-          nextPalette.text_primary.hex,
-          nextPalette.background.hex
-        ),
-        wcag_cta_contrast: contrastBetween(
-          nextPalette.cta_text.hex,
-          nextPalette.cta_background.hex
-        ),
+        wcag_body_contrast: normalized
+          ? contrastBetween(nextPalette.text_primary.hex, nextPalette.background.hex)
+          : prev.wcag_body_contrast,
+        wcag_cta_contrast: normalized
+          ? contrastBetween(nextPalette.cta_text.hex, nextPalette.cta_background.hex)
+          : prev.wcag_cta_contrast,
       };
     });
     setDirty(true);
@@ -209,46 +431,206 @@ export function DesignSystemView({
       const target = prev.conflicts.find((c) => c.conflict_id === conflictId);
       if (!target) return prev;
 
-      const updatedPalette: PaletteSpec = { ...prev.palette };
-      const maybeHex = target.overridden_value.match(/#[0-9a-fA-F]{6}/)?.[0];
-      if (maybeHex) {
-        // Match exact token segment (e.g. "palette.cta_background" -> "cta_background", never "background")
-        const segments = target.field_path
-          .toLowerCase()
-          .replace(/\.hex$/, "")
-          .split(".");
-        const matchedField =
-          PALETTE_FIELDS.find((f) => segments.includes(f.key)) ||
-          [...PALETTE_FIELDS]
-            .sort((a, b) => b.key.length - a.key.length)
-            .find((f) => target.field_path.toLowerCase().includes(f.key));
+      let updatedPalette: PaletteSpec = { ...prev.palette };
+      let updatedTypography = prev.typography;
+      let updatedButtonStyle = prev.button_style;
+      let updatedLayout = prev.layout;
 
-        if (matchedField) {
-          updatedPalette[matchedField.key] = {
-            ...updatedPalette[matchedField.key],
-            hex: maybeHex.toUpperCase(),
-            source: target.overridden_source,
+      const lowerPath = target.field_path.toLowerCase().trim();
+      const segments = lowerPath.replace(/\.hex$/, "").split(/[./]/);
+      const nextValRaw = target.overridden_value.trim();
+      const nextSrc = target.overridden_source;
+
+      // 1. Exact token matching for palette conflicts (never confusing cta_background with background)
+      const matchedPaletteField =
+        PALETTE_FIELDS.find((f) => segments.includes(f.key)) ||
+        (lowerPath.startsWith("palette.") || lowerPath.startsWith("color")
+          ? [...PALETTE_FIELDS]
+              .sort((a, b) => b.key.length - a.key.length)
+              .find((f) => lowerPath.includes(f.key))
+          : undefined);
+
+      if (matchedPaletteField) {
+        const resolvedHex = resolveCssColorForPalette(nextValRaw, updatedPalette.background.hex);
+        if (resolvedHex) {
+          updatedPalette[matchedPaletteField.key] = {
+            ...updatedPalette[matchedPaletteField.key],
+            hex: resolvedHex,
+            source: nextSrc,
+          };
+          updatedPalette = enforceReadableContrast(
+            updatedPalette,
+            matchedPaletteField.key,
+            nextSrc
+          );
+        }
+      } else if (
+        lowerPath.startsWith("button") ||
+        lowerPath.includes("border_radius") ||
+        lowerPath.includes("padding_")
+      ) {
+        // Supports single-field conflicts (e.g. button_style.border_radius_px) AND composite
+        // geometry conflicts (e.g. "padding 14px 28px, uppercase, letter-spacing 1px").
+        let nextBtn = { ...prev.button_style, source: nextSrc };
+        const lowVal = nextValRaw.toLowerCase();
+
+        if (lowerPath.includes("radius")) {
+          const radNum = nextValRaw.match(/(\d+)/);
+          if (radNum) {
+            nextBtn.border_radius_px = Math.max(0, Math.min(50, parseInt(radNum[1], 10)));
+          }
+        } else {
+          const inlineRad = nextValRaw.match(/radius[:\s]+(\d+)/i);
+          if (inlineRad) {
+            nextBtn.border_radius_px = Math.max(0, Math.min(50, parseInt(inlineRad[1], 10)));
+          }
+        }
+
+        const padMatch = nextValRaw.match(/padding(?:[:\s]+)(\d+)\s*px(?:\s+(\d+)\s*px)?/i);
+        if (padMatch) {
+          const pv = Math.max(6, Math.min(32, parseInt(padMatch[1], 10)));
+          const ph = padMatch[2]
+            ? Math.max(12, Math.min(64, parseInt(padMatch[2], 10)))
+            : Math.max(12, Math.min(64, pv));
+          nextBtn = { ...nextBtn, padding_v_px: pv, padding_h_px: ph };
+        } else if (lowerPath.includes("padding_v") || lowerPath.includes("padding_h")) {
+          const nums = Array.from(nextValRaw.matchAll(/(\d+)/g)).map((m) => parseInt(m[1], 10));
+          if (nums.length >= 1) {
+            if (lowerPath.includes("padding_h") && !lowerPath.includes("padding_v")) {
+              nextBtn.padding_h_px = Math.max(12, Math.min(64, nums[0]));
+            } else {
+              nextBtn.padding_v_px = Math.max(6, Math.min(32, nums[0]));
+              if (nums.length >= 2) {
+                nextBtn.padding_h_px = Math.max(12, Math.min(64, nums[1]));
+              }
+            }
+          }
+        }
+
+        if (
+          lowerPath.includes("text_transform") ||
+          lowerPath.includes("case") ||
+          /\b(uppercase|capitalize|lowercase)\b/i.test(lowVal) ||
+          /text-transform\s*:?\s*none/i.test(lowVal)
+        ) {
+          nextBtn.text_transform = lowVal.includes("uppercase")
+            ? "uppercase"
+            : lowVal.includes("capitalize")
+              ? "capitalize"
+              : "none";
+        }
+
+        const lsNum = nextValRaw.match(/(?:letter-spacing|tracking)[:\s]+([0-9.]+)\s*px/i);
+        if (lsNum) {
+          nextBtn.letter_spacing_px = Math.max(0, Math.min(4, parseFloat(lsNum[1])));
+        } else if (/(?:letter-spacing|tracking)[:\s]+(?:normal|0\b)/i.test(lowVal)) {
+          nextBtn.letter_spacing_px = 0;
+        } else if (lowerPath.includes("letter_spacing")) {
+          const num = nextValRaw.match(/([0-9.]+)/);
+          nextBtn.letter_spacing_px = num ? Math.max(0, Math.min(4, parseFloat(num[1]))) : 0;
+        }
+
+        updatedButtonStyle = nextBtn;
+      } else if (
+        lowerPath.startsWith("typography") ||
+        lowerPath.includes("base_size") ||
+        lowerPath.includes("line_height") ||
+        lowerPath.includes("heading_font") ||
+        lowerPath.includes("body_font")
+      ) {
+        let nextTypo = { ...prev.typography, source: nextSrc };
+
+        if (lowerPath.includes("heading_font")) {
+          const cleanFont = cleanPrimaryFontFamily(nextValRaw.split("(")[0]);
+          if (cleanFont) {
+            nextTypo = {
+              ...nextTypo,
+              heading_font: cleanFont,
+              email_safe_heading_stack: stackForFont(cleanFont, "Georgia, 'Times New Roman', serif"),
+            };
+          }
+        } else if (lowerPath.includes("body_font")) {
+          const cleanFont = cleanPrimaryFontFamily(nextValRaw.split("(")[0]);
+          if (cleanFont) {
+            nextTypo = {
+              ...nextTypo,
+              body_font: cleanFont,
+              email_safe_body_stack: stackForFont(cleanFont, "'Helvetica Neue', Arial, sans-serif"),
+            };
+          }
+        } else {
+          // Handles single base_size_px / line_height AND composite "15px / 1.6 line-height" or "14px / 20px"
+          if (lowerPath.includes("line_height") && !lowerPath.includes("base_size")) {
+            const floatMatch = nextValRaw.match(/(\d+(?:\.\d+)?)/);
+            if (floatMatch) {
+              const rawLh = parseFloat(floatMatch[1]);
+              const normalizedLh =
+                rawLh > 3 ? Math.round((rawLh / nextTypo.base_size_px) * 100) / 100 : rawLh;
+              nextTypo.line_height = Math.max(1.1, Math.min(2.2, normalizedLh));
+            }
+          } else {
+            const sizeMatch = nextValRaw.match(/(\d+)\s*(?:px)?/i);
+            if (sizeMatch) {
+              nextTypo.base_size_px = Math.max(12, Math.min(22, parseInt(sizeMatch[1], 10)));
+            }
+            const slashPart = nextValRaw.split("/")[1] || "";
+            const lhMatch =
+              slashPart.match(/(\d+(?:\.\d+)?)\s*(px)?/i) ||
+              nextValRaw.match(/line[-\s]?height[:\s]+(\d+(?:\.\d+)?)\s*(px)?/i);
+            if (lhMatch) {
+              const rawLh = parseFloat(lhMatch[1]);
+              const isPx = Boolean(lhMatch[2]) || rawLh > 3;
+              const normalizedLh = isPx
+                ? Math.round((rawLh / nextTypo.base_size_px) * 100) / 100
+                : rawLh;
+              nextTypo.line_height = Math.max(1.1, Math.min(2.2, normalizedLh));
+            }
+          }
+        }
+        updatedTypography = nextTypo;
+      } else if (lowerPath.includes("card_radius")) {
+        const numMatch = nextValRaw.match(/(\d+)/);
+        if (numMatch) {
+          updatedLayout = {
+            ...prev.layout,
+            card_radius_px: Math.max(0, Math.min(32, parseInt(numMatch[1], 10))),
+          };
+        }
+      } else if (lowerPath.includes("email_width")) {
+        const numMatch = nextValRaw.match(/(\d{3})/);
+        if (numMatch) {
+          updatedLayout = {
+            ...prev.layout,
+            email_width_px: Math.max(540, Math.min(680, parseInt(numMatch[1], 10))),
           };
         }
       }
 
-      // Preserve true provenance on both sides by swapping winning <-> overridden
-      const updatedConflicts = prev.conflicts.map((c) =>
-        c.conflict_id === conflictId
-          ? {
-              ...c,
-              winning_source: c.overridden_source,
-              winning_value: c.overridden_value,
-              overridden_source: c.winning_source,
-              overridden_value: c.winning_value,
-              resolved_by_user: true,
-            }
-          : c
-      );
+      // Preserve true provenance on both sides by swapping winning <-> overridden.
+      // When the user flips back to the canonical higher-precedence source, clear resolved_by_user
+      // so the original explanation and badges return cleanly without stale override text.
+      const updatedConflicts = prev.conflicts.map((c) => {
+        if (c.conflict_id !== conflictId) return c;
+        const newWinSrc = c.overridden_source;
+        const newOverSrc = c.winning_source;
+        const isOverrideAgainstPrecedence =
+          SOURCE_PRECEDENCE_RANK[newWinSrc] < SOURCE_PRECEDENCE_RANK[newOverSrc];
+        return {
+          ...c,
+          winning_source: newWinSrc,
+          winning_value: c.overridden_value,
+          overridden_source: newOverSrc,
+          overridden_value: c.winning_value,
+          resolved_by_user: isOverrideAgainstPrecedence,
+        };
+      });
 
       return {
         ...prev,
         palette: updatedPalette,
+        typography: updatedTypography,
+        button_style: updatedButtonStyle,
+        layout: updatedLayout,
         conflicts: updatedConflicts,
         wcag_body_contrast: contrastBetween(
           updatedPalette.text_primary.hex,
@@ -500,14 +882,16 @@ export function DesignSystemView({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Editable Color Palette */}
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-          <div className="mb-4 flex items-center justify-between">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Palette className="h-4 w-4 text-slate-700" />
-              <h3 className="text-sm font-semibold text-slate-900">Color Palette (Editable)</h3>
+              <Palette className="h-4 w-4 shrink-0 text-slate-700" />
+              <h3 className="whitespace-nowrap text-sm font-semibold text-slate-900">
+                Color Palette (Editable)
+              </h3>
             </div>
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex items-center gap-1.5 text-xs">
               <span
-                className={`rounded-md px-2 py-0.5 font-medium ${
+                className={`whitespace-nowrap rounded-md px-2 py-0.5 font-medium ${
                   draft.wcag_body_contrast >= 4.5
                     ? "bg-emerald-50 text-emerald-700"
                     : "bg-amber-50 text-amber-700"
@@ -516,7 +900,7 @@ export function DesignSystemView({
                 Body {draft.wcag_body_contrast}:1
               </span>
               <span
-                className={`rounded-md px-2 py-0.5 font-medium ${
+                className={`whitespace-nowrap rounded-md px-2 py-0.5 font-medium ${
                   draft.wcag_cta_contrast >= 4.5
                     ? "bg-emerald-50 text-emerald-700"
                     : "bg-amber-50 text-amber-700"
@@ -538,7 +922,7 @@ export function DesignSystemView({
                   <label className="relative h-9 w-9 shrink-0 cursor-pointer overflow-hidden rounded-md border border-slate-300 shadow-2xs">
                     <input
                       type="color"
-                      value={token.hex}
+                      value={expandHexIfValid(token.hex) ?? "#000000"}
                       onChange={(e) => updateColor(key, e.target.value)}
                       className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
                     />
@@ -592,6 +976,27 @@ export function DesignSystemView({
               color: draft.palette.text_primary.hex,
             }}
           >
+            <div className="mb-2.5 flex items-center justify-between gap-2">
+              <span
+                className="inline-block rounded border px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-wider transition-colors"
+                style={{
+                  backgroundColor: draft.palette.surface.hex,
+                  borderColor: draft.palette.border.hex,
+                  color: pickReadableColor(draft.palette.surface.hex, [
+                    draft.palette.text_muted.hex,
+                    draft.palette.text_primary.hex,
+                  ]),
+                }}
+              >
+                {draft.palette.theme_mode} · surface {draft.palette.surface.hex}
+              </span>
+              <span
+                className="font-mono text-[10px]"
+                style={{ color: draft.palette.text_muted.hex }}
+              >
+                {draft.typography.base_size_px}px / {draft.typography.line_height}
+              </span>
+            </div>
             <div
               className="text-xl leading-tight"
               style={{
@@ -603,9 +1008,10 @@ export function DesignSystemView({
               {draft.brand_name} — Live Specimen
             </div>
             <p
-              className="mt-2 text-sm"
+              className="mt-2"
               style={{
                 fontFamily: draft.typography.email_safe_body_stack,
+                fontSize: `${Math.min(18, Math.max(13, draft.typography.base_size_px - 1))}px`,
                 lineHeight: draft.typography.line_height,
                 color: draft.palette.text_muted.hex,
               }}
@@ -618,6 +1024,13 @@ export function DesignSystemView({
                 style={{
                   backgroundColor: draft.palette.cta_background.hex,
                   color: draft.palette.cta_text.hex,
+                  border:
+                    contrastBetween(
+                      draft.palette.cta_background.hex,
+                      draft.palette.background.hex
+                    ) < 1.4
+                      ? `1.5px solid ${draft.palette.cta_text.hex}`
+                      : "none",
                   borderRadius: `${draft.button_style.border_radius_px}px`,
                   padding: `${Math.min(draft.button_style.padding_v_px, 14)}px ${Math.min(
                     draft.button_style.padding_h_px,
@@ -891,7 +1304,16 @@ export function DesignSystemView({
                   key={asset.asset_id}
                   className="overflow-hidden rounded-lg border border-slate-200 bg-slate-50"
                 >
-                  <div className="flex h-24 items-center justify-center bg-slate-100/70 p-2">
+                  <div
+                    className={`flex h-24 items-center justify-center p-2 ${
+                      asset.visual_tone === "light_on_transparent" ||
+                      (asset.role === "logo" &&
+                        !asset.visual_tone &&
+                        hexLuminance(draft.palette.background.hex) < 0.22)
+                        ? "bg-slate-900"
+                        : "bg-slate-100/70"
+                    }`}
+                  >
                     <img
                       src={asset.url}
                       alt={asset.alt_text || asset.role}
@@ -899,8 +1321,8 @@ export function DesignSystemView({
                       loading="lazy"
                     />
                   </div>
-                  <div className="flex items-center justify-between border-t border-slate-200 bg-white px-2 py-1 text-[10px]">
-                    <span className="font-semibold uppercase text-slate-700">{asset.role}</span>
+                  <div className="flex items-center justify-between gap-1.5 border-t border-slate-200 bg-white px-2 py-1 text-[10px]">
+                    <span className="shrink-0 font-semibold uppercase text-slate-700">{asset.role}</span>
                     <span className="truncate text-slate-400">
                       {asset.width && asset.height ? `${asset.width}x${asset.height}` : asset.source}
                     </span>

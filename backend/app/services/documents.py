@@ -18,7 +18,7 @@ from pypdf import PdfReader
 
 from app.config import settings
 from app.schemas.design_system import BrandAsset, SourceDocumentSummary
-from app.services.color_math import rgb_string_to_hex
+from app.services.color_math import classify_logo_bytes, rgb_string_to_hex
 
 HEX_INLINE_RE = re.compile(r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b")
 RGB_INLINE_RE = re.compile(r"rgba?\([^)]+\)")
@@ -226,6 +226,8 @@ def parse_brand_image(
         else "product"
     )
 
+    visual_tone = classify_logo_bytes(raw_bytes, filename) if role == "logo" else None
+
     asset = BrandAsset(
         asset_id=asset_id,
         role=role,
@@ -233,6 +235,7 @@ def parse_brand_image(
         alt_text=Path(filename).stem.replace("-", " ").replace("_", " ").strip(),
         width=width,
         height=height,
+        visual_tone=visual_tone,
         source="uploaded_image",
         verified=True,
     )

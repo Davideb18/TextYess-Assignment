@@ -15,8 +15,8 @@ from PIL import Image
 
 from app.config import settings
 from app.schemas.design_system import BrandAsset
-from app.services.color_math import rgb_string_to_hex
-from app.services.url_guard import validate_and_normalize_url
+from app.services.color_math import classify_logo_bytes, rgb_string_to_hex
+from app.services.url_guard import strip_tracking_params, validate_and_normalize_url
 
 BOT_CHALLENGE_MARKERS = (
     "just a moment...",
@@ -39,7 +39,15 @@ DOM_EXTRACTION_JS = r"""
     map[val] = (map[val] || 0) + w;
   };
 
+  const isConsentBanner = (el) =>
+    Boolean(
+      el.closest(
+        '[id*="onetrust"], [class*="onetrust"], [id*="cookiebot"], [class*="cookiebot"], [id*="cookie-banner"], [class*="cookie-banner"], [class*="consent-banner"]'
+      )
+    );
+
   const isVisible = (el) => {
+    if (isConsentBanner(el)) return false;
     const cs = window.getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.1) return false;
     const r = el.getBoundingClientRect();
@@ -161,9 +169,12 @@ DOM_EXTRACTION_JS = r"""
   // Candidate logos and product/hero images with contextual alt fallback
   const images = [];
   const seenSrc = new Set();
+  let headerLogoCount = 0;
   for (const img of document.querySelectorAll('img')) {
+    if (isConsentBanner(img)) continue;
     const src = img.currentSrc || img.src || '';
     if (!src || !src.startsWith('http') || seenSrc.has(src)) continue;
+    if (src.toLowerCase().includes('cookie-banner') || src.toLowerCase().includes('onetrust')) continue;
     const r = img.getBoundingClientRect();
     const w = img.naturalWidth || Math.round(r.width);
     const h = img.naturalHeight || Math.round(r.height);
@@ -174,10 +185,43 @@ DOM_EXTRACTION_JS = r"""
       const cardHeading = img.closest('article, section, li, div')?.querySelector('h1, h2, h3, h4')?.innerText || '';
       alt = (fig || linkTxt || cardHeading || '').trim().replace(/\s+/g, ' ');
     }
-    const inHeader = Boolean(img.closest('header, nav, [class*="logo"]'));
+    const inHeader = Boolean(img.closest('header, nav, [class*="logo"], [id*="logo"]'));
+    const inMegaMenu = Boolean(
+      img.closest('nav ul, nav li, [role="menu"], [class*="megamenu"], [class*="mega-menu"], [class*="dropdown"], [class*="drawer"]')
+    );
+    const parentLink = img.closest('a');
+    let linksToHome = false;
+    if (parentLink && parentLink.href) {
+      try {
+        const u = new URL(parentLink.href, window.location.href);
+        linksToHome =
+          u.origin === window.location.origin &&
+          /^\/([a-z]{2}(?:-[a-z]{2})?\/?)?$/i.test(u.pathname);
+      } catch {}
+    }
+    const logoSignals = (
+      src + ' ' + (img.alt || '') + ' ' + String(img.className || '') + ' ' + String(img.id || '') + ' ' +
+      String(parentLink?.className || '') + ' ' + String(parentLink?.getAttribute('aria-label') || '')
+    ).toLowerCase();
+    const hasExplicitLogoWord =
+      logoSignals.includes('logo') || logoSignals.includes('brandmark') || logoSignals.includes('wordmark');
+    const renderedH = r.height > 0 ? r.height : h;
+    const aspect = w / Math.max(h, 1);
+    const isLogo =
+      headerLogoCount < 2 &&
+      inHeader &&
+      (hasExplicitLogoWord || (!inMegaMenu && linksToHome && w >= 36 && renderedH >= 10 && renderedH <= 110 && aspect >= 1.15));
+
+    if (isLogo) {
+      headerLogoCount += 1;
+    } else {
+      // Never treat non-logo <header>/<nav> thumbnails (e.g. mega-menu category icons)
+      // or collapsed 0x0 drawer images as main storefront hero/product photography.
+      if (inHeader) continue;
+      if (r.width < 32 || r.height < 32) continue;
+      if (w < 240 || h < 150) continue;
+    }
     const lowerAll = (src + ' ' + alt + ' ' + String(img.className || '')).toLowerCase();
-    const isLogo = inHeader && (lowerAll.includes('logo') || (w >= 40 && h >= 14 && h <= 160));
-    if (!isLogo && (w < 240 || h < 150)) continue;
     if (lowerAll.includes('pixel') || lowerAll.includes('tracker') || lowerAll.includes('sprite')) continue;
     seenSrc.add(src);
     images.push({
@@ -185,7 +229,7 @@ DOM_EXTRACTION_JS = r"""
       alt: alt.slice(0, 120),
       width: w,
       height: h,
-      role: isLogo ? 'logo' : (r.top < 850 && w >= 600 ? 'hero' : 'product'),
+      role: isLogo ? 'logo' : (r.top >= 0 && r.top < 850 && w >= 600 ? 'hero' : 'product'),
       top: Math.round(r.top),
     });
     if (images.length >= 18) break;
@@ -417,11 +461,25 @@ async def _harvest_with_playwright(url: str) -> WebsiteHarvestResult:
                     )
                 )
 
+            # Classify foreground ink vs. transparency on harvested logo assets so dark/light
+            # transparent logos are never placed invisibly on same-polarity email headers.
+            for logo_asset in [a for a in assets if a.role == "logo"][:3]:
+                try:
+                    safe_logo_url = validate_and_normalize_url(logo_asset.url, resolve_dns=True)
+                    logo_resp = await context.request.get(safe_logo_url, timeout=3000)
+                    if logo_resp.ok:
+                        logo_bytes = await logo_resp.body()
+                        if len(logo_bytes) <= 2 * 1024 * 1024:
+                            logo_asset.visual_tone = classify_logo_bytes(logo_bytes, logo_asset.url)
+                except Exception:
+                    continue
+
+            clean_final_url = strip_tracking_params(raw.get("finalUrl", url))
             body_bg_hex = rgb_string_to_hex(raw.get("bodyBg", "")) or rgb_string_to_hex(
                 raw.get("htmlBg", "")
             )
             telemetry = {
-                "final_url": raw.get("finalUrl", url),
+                "final_url": clean_final_url,
                 "title": raw.get("title", ""),
                 "lang": raw.get("lang", ""),
                 "meta_description": raw.get("metaDescription", ""),
@@ -457,7 +515,7 @@ async def _harvest_with_playwright(url: str) -> WebsiteHarvestResult:
 
             return WebsiteHarvestResult(
                 url=url,
-                final_url=raw.get("finalUrl", url),
+                final_url=clean_final_url,
                 scrape_method="playwright",
                 telemetry=telemetry,
                 assets=assets[:18],
@@ -486,7 +544,7 @@ async def _harvest_with_httpx(url: str, prior_error: str) -> WebsiteHarvestResul
         async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
             resp = await client.get(url, headers=headers)
             html = resp.text
-            final_url = str(resp.url)
+            final_url = strip_tracking_params(str(resp.url))
             if _looks_like_bot_challenge("", html[:2000], resp.status_code):
                 warnings.append(
                     f"Target website returned HTTP {resp.status_code} or bot protection. "

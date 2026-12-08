@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -32,6 +34,7 @@ class StudioMessageRequest(BaseModel):
     model: str | None = None
     target_block_id: str | None = None
     target_block_ids: list[str] | None = None
+    base_version: int | None = None
 
 
 @router.post("/sessions", response_model=SessionSummary)
@@ -101,6 +104,7 @@ async def stream_session_message(
             user_message=payload.message.strip(),
             model_override=payload.model,
             target_block_ids=merged_targets or None,
+            base_version=payload.base_version,
         ):
             if await request.is_disconnected():
                 break
@@ -131,7 +135,14 @@ def export_standalone_html(
     standalone = compile_email_document(
         doc.envelope, doc.blocks, ds, version=doc.version, standalone_export=True
     )
-    filename = f"{ds.brand_name.lower().replace(' ', '-')}-v{doc.version}.html"
+    ascii_brand = (
+        unicodedata.normalize("NFKD", ds.brand_name or "email")
+        .encode("ascii", "ignore")
+        .decode("ascii")
+        .lower()
+    )
+    safe_slug = re.sub(r"[^a-z0-9]+", "-", ascii_brand).strip("-") or "email"
+    filename = f"{safe_slug}-v{doc.version}.html"
     return HTMLResponse(
         content=standalone.compiled_html,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},

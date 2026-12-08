@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 
+from PIL import Image
 from pydantic import BaseModel, Field
 
 from app.config import settings
@@ -36,6 +38,27 @@ class RenderVerificationResult(BaseModel):
     audit_usage: TokenUsage | None = None
 
 
+def _compress_email_capture(png_bytes: bytes) -> str:
+    """Downscale tall full-page PNGs into compact JPEGs (~60KB) for fast vision QA & UI preview."""
+    with Image.open(io.BytesIO(png_bytes)) as opened:
+        rgb = opened.convert("RGB")
+        if rgb.width > 660 or rgb.height > 1800:
+            rgb.thumbnail((660, 1800), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=76, optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+WAIT_FOR_IMAGES_JS = """() => Promise.race([
+  Promise.all(
+    Array.from(document.images)
+      .filter(img => !img.complete)
+      .map(img => new Promise(res => { img.onload = img.onerror = res; }))
+  ),
+  new Promise(res => setTimeout(res, 3500))
+])"""
+
+
 async def verify_email_render(
     doc: EmailDocument,
     ds: DesignSystem,
@@ -51,7 +74,7 @@ async def verify_email_render(
     mobile_overflow = 0
     broken_imgs = 0
     rendered_height = 0
-    screenshot_b64: str | None = None
+    screenshot_jpeg_b64: str | None = None
 
     renderable_html = compile_email_document(
         doc.envelope, doc.blocks, ds, version=doc.version, standalone_export=True
@@ -62,8 +85,9 @@ async def verify_email_render(
         try:
             ctx = await browser.new_context(viewport={"width": 660, "height": 960})
             page = await ctx.new_page()
-            await page.set_content(renderable_html, wait_until="load", timeout=10000)
-            await page.wait_for_timeout(400)
+            await page.set_content(renderable_html, wait_until="domcontentloaded", timeout=8000)
+            await page.evaluate(WAIT_FOR_IMAGES_JS)
+            await page.wait_for_timeout(200)
 
             desktop_metrics = await page.evaluate(
                 """() => {
@@ -81,12 +105,13 @@ async def verify_email_render(
             broken_imgs = int(desktop_metrics["broken"])
 
             png_bytes = await page.screenshot(full_page=True, type="png")
-            screenshot_b64 = base64.b64encode(png_bytes).decode("ascii")
+            screenshot_jpeg_b64 = _compress_email_capture(png_bytes)
             await ctx.close()
 
             m_ctx = await browser.new_context(viewport={"width": 375, "height": 812})
             m_page = await m_ctx.new_page()
-            await m_page.set_content(renderable_html, wait_until="load", timeout=10000)
+            await m_page.set_content(renderable_html, wait_until="domcontentloaded", timeout=8000)
+            await m_page.evaluate(WAIT_FOR_IMAGES_JS)
             mobile_overflow = int(
                 await m_page.evaluate(
                     "() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)"
@@ -124,7 +149,7 @@ async def verify_email_render(
     visual_audit: VisualAuditFeedback | None = None
     audit_usage: TokenUsage | None = None
 
-    if include_visual_audit and screenshot_b64:
+    if include_visual_audit and screenshot_jpeg_b64:
         key = settings.openrouter_api_key or os.environ.get("OPENROUTER_API_KEY", "")
         ai = client or (OpenRouterClient(api_key=key) if key else None)
         if ai:
@@ -134,7 +159,9 @@ async def verify_email_render(
                 "theme_mode": ds.palette.theme_mode,
                 "palette": {
                     "background": ds.palette.background.hex,
+                    "surface": ds.palette.surface.hex,
                     "primary": ds.palette.primary.hex,
+                    "accent": ds.palette.accent.hex,
                     "cta_background": ds.palette.cta_background.hex,
                     "cta_text": ds.palette.cta_text.hex,
                     "text_primary": ds.palette.text_primary.hex,
@@ -144,16 +171,16 @@ async def verify_email_render(
                     "body_font": ds.typography.body_font,
                 },
                 "button_radius_px": ds.button_style.border_radius_px,
-                "voice_pillars": ds.voice.tone_pillars,
-                "forbidden_patterns": ds.voice.forbidden_patterns,
             }
             messages = [
                 {
                     "role": "system",
                     "content": (
-                        "You are a strict Email Design QA Reviewer. Inspect the rendered email screenshot "
-                        "against the brand Design System JSON. Check visual hierarchy, contrast, spacing, "
-                        "CTA visibility, and brand fidelity. Output ONLY valid JSON matching the schema."
+                        "You are an Email Visual & Layout QA Reviewer. Inspect the rendered email screenshot "
+                        "against the brand visual Design System JSON. Evaluate visual hierarchy, palette adherence, "
+                        "text/CTA contrast legibility, spacing, image fit, and whether the Subject matches the "
+                        "visible hero offer. Do NOT penalize user-requested promotional discounts or time windows. "
+                        "Output ONLY valid JSON matching the schema."
                     ),
                 },
                 {
@@ -169,7 +196,7 @@ async def verify_email_render(
                         },
                         {
                             "type": "image_url",
-                            "image_url": {"url": f"data:image/png;base64,{screenshot_b64}"},
+                            "image_url": {"url": f"data:image/jpeg;base64,{screenshot_jpeg_b64}"},
                         },
                     ],
                 },
@@ -187,7 +214,7 @@ async def verify_email_render(
                         max_tokens=1024,
                         response_format=resp_fmt,
                         reasoning_effort="low",
-                        timeout=18.0,
+                        timeout=14.0,
                     )
                     visual_audit = VisualAuditFeedback.model_validate_json(
                         extract_json_object(resp.content)
@@ -226,7 +253,7 @@ async def verify_email_render(
         mobile_overflow_px=mobile_overflow,
         broken_image_count=broken_imgs,
         rendered_height_px=rendered_height,
-        screenshot_data_uri=f"data:image/png;base64,{screenshot_b64}" if screenshot_b64 else None,
+        screenshot_data_uri=f"data:image/jpeg;base64,{screenshot_jpeg_b64}" if screenshot_jpeg_b64 else None,
         visual_audit=visual_audit,
         audit_usage=audit_usage,
     )

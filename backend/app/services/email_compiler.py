@@ -9,38 +9,102 @@ import re
 from pathlib import Path
 
 import css_inline
-from bs4 import BeautifulSoup, Comment, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from app.config import settings
-from app.schemas.design_system import DesignSystem
+from app.schemas.design_system import BrandAsset, DesignSystem
 from app.schemas.email_document import EmailBlock, EmailDocument, EmailEnvelope, QAIssue, QAReport
-from app.services.color_math import contrast_ratio, rgb_string_to_hex
+from app.services.color_math import contrast_ratio, relative_luminance, rgb_string_to_hex
 
 DANGEROUS_TAGS = {"script", "iframe", "object", "embed", "form", "input", "textarea", "select", "applet"}
 STYLE_COLOR_RE = re.compile(r"(?<![a-zA-Z-])color\s*:\s*([^;\"']+)", re.IGNORECASE)
 STYLE_BG_RE = re.compile(r"background(?:-color)?\s*:\s*([^;\"']+)", re.IGNORECASE)
+STYLE_FONT_SIZE_RE = re.compile(r"font-size\s*:\s*([0-9.]+)\s*px", re.IGNORECASE)
+STYLE_FONT_WEIGHT_RE = re.compile(r"font-weight\s*:\s*([a-zA-Z0-9]+)", re.IGNORECASE)
 GMAIL_CLIP_LIMIT_BYTES = 102 * 1024
 
 
 def _parse_css_color(raw: str) -> str | None:
     if not raw:
         return None
-    token = raw.strip().split()[0].strip()
+    stripped = raw.strip()
+    token = stripped.split()[0].strip().rstrip(",")
     if token.startswith("#"):
         return rgb_string_to_hex(token)
     if token.lower().startswith("rgb"):
-        return rgb_string_to_hex(raw.strip())
+        rgb_m = re.search(r"rgba?\([^)]+\)", stripped, re.IGNORECASE)
+        return rgb_string_to_hex(rgb_m.group(0)) if rgb_m else None
+    hex_in_grad = re.search(r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b", stripped)
+    if hex_in_grad:
+        return rgb_string_to_hex(hex_in_grad.group(0))
     return None
 
 
-def _build_asset_lookup(ds: DesignSystem) -> dict[str, str]:
-    lookup: dict[str, str] = {}
+def _build_asset_lookup(ds: DesignSystem) -> dict[str, BrandAsset]:
+    lookup: dict[str, BrandAsset] = {}
     for asset in ds.assets:
         url = asset.url.strip()
         if url:
-            lookup[url] = url
-            lookup[url.rstrip("/")] = url
+            lookup[url] = asset
+            lookup[url.rstrip("/")] = asset
     return lookup
+
+
+def _resolve_effective_bg_hex(el: Tag, fallback_bg: str, *, include_self: bool = True) -> str:
+    node: Tag | None = el if include_self else (el.parent if isinstance(el.parent, Tag) else None)
+    while isinstance(node, Tag) and node.name not in ("[document]", "html", "body"):
+        style_str = str(node.get("style", ""))
+        if style_str:
+            for bg_m in STYLE_BG_RE.finditer(style_str):
+                parsed = _parse_css_color(bg_m.group(1))
+                if parsed:
+                    return parsed
+        bgcolor_attr = str(node.get("bgcolor", "")).strip()
+        if bgcolor_attr:
+            parsed_attr = _parse_css_color(bgcolor_attr)
+            if parsed_attr:
+                return parsed_attr
+        node = node.parent if isinstance(node.parent, Tag) else None
+    return fallback_bg
+
+
+def _resolve_effective_fg_hex(el: Tag, fallback_fg: str) -> str:
+    node: Tag | None = el
+    while isinstance(node, Tag) and node.name not in ("[document]", "html", "body"):
+        style_str = str(node.get("style", ""))
+        if style_str:
+            fg_m = STYLE_COLOR_RE.search(style_str)
+            if fg_m:
+                parsed = _parse_css_color(fg_m.group(1))
+                if parsed:
+                    return parsed
+        node = node.parent if isinstance(node.parent, Tag) else None
+    return fallback_fg
+
+
+def _is_large_wcag_text(el: Tag) -> bool:
+    size_px: float | None = None
+    is_bold = el.name in ("h1", "h2", "h3", "strong", "b")
+    node: Tag | None = el
+    while isinstance(node, Tag) and node.name not in ("[document]", "html", "body"):
+        style_str = str(node.get("style", ""))
+        if style_str:
+            if size_px is None:
+                sm = STYLE_FONT_SIZE_RE.search(style_str)
+                if sm:
+                    try:
+                        size_px = float(sm.group(1))
+                    except ValueError:
+                        pass
+            wm = STYLE_FONT_WEIGHT_RE.search(style_str)
+            if wm:
+                w_raw = wm.group(1).strip().lower()
+                if w_raw in ("bold", "bolder") or (w_raw.isdigit() and int(w_raw) >= 600):
+                    is_bold = True
+        node = node.parent if isinstance(node.parent, Tag) else None
+    if size_px is None:
+        size_px = 28.0 if el.name == "h1" else 22.0 if el.name == "h2" else 16.0
+    return size_px >= 24.0 or (is_bold and size_px >= 18.5)
 
 
 def _inline_local_upload_as_data_uri(url: str) -> str | None:
@@ -104,7 +168,13 @@ def sanitize_and_harden_block(
     issues: list[QAIssue] = []
     broken_replaced = 0
     min_contrast: float | None = None
+    seen_low_contrast: set[tuple[str, str]] = set()
     verified_lookup = _build_asset_lookup(ds)
+    default_link_fg = (
+        ds.palette.primary.hex
+        if contrast_ratio(ds.palette.primary.hex, ds.palette.background.hex) >= 4.5
+        else ds.palette.text_primary.hex
+    )
 
     soup = BeautifulSoup(block.html_fragment or "", "lxml")
     body = soup.body if soup.body else soup
@@ -143,15 +213,41 @@ def sanitize_and_harden_block(
                 unsub_markers = ("unsub", "disiscriv", "désinscr", "desinscr", "abmeld", "baja", "cancelar")
                 if not any(m in text_lower for m in unsub_markers):
                     el["href"] = ds.website_url
-            el["target"] = "_blank"
-            el["rel"] = "noopener noreferrer"
+            final_href = str(el.get("href", "")).strip()
+            if final_href.startswith("#"):
+                el.attrs.pop("target", None)
+                el.attrs.pop("rel", None)
+            else:
+                el["target"] = "_blank"
+                el["rel"] = "noopener noreferrer"
+
+            # Ensure button-styled <a> links whose fill blends into the surrounding background keep a crisp border
+            a_style = str(el.get("style", "")).strip()
+            if a_style and "padding" in a_style.lower() and "border:" not in a_style.lower():
+                parent_style = str(el.parent.get("style", "")) if isinstance(el.parent, Tag) else ""
+                if "border:" not in parent_style.lower():
+                    a_bg_m = STYLE_BG_RE.search(a_style)
+                    a_bg_hex = _parse_css_color(a_bg_m.group(1)) if a_bg_m else None
+                    if a_bg_hex:
+                        surrounding_bg = _resolve_effective_bg_hex(
+                            el, ds.palette.background.hex, include_self=False
+                        )
+                        if contrast_ratio(a_bg_hex, surrounding_bg) < 1.4:
+                            a_fg_m = STYLE_COLOR_RE.search(a_style)
+                            border_hex = (
+                                (_parse_css_color(a_fg_m.group(1)) if a_fg_m else None)
+                                or ds.palette.cta_text.hex
+                            )
+                            sep = ";" if not a_style.endswith(";") else ""
+                            el["style"] = f"{a_style}{sep}border:1.5px solid {border_hex};"
 
         # Verify every <img> against the brand's real asset catalog
         if el.name == "img":
             src = str(el.get("src", "")).strip()
             alt = str(el.get("alt", "")).strip()
             is_data = src.startswith("data:image/")
-            is_verified = (src in verified_lookup) or (src.rstrip("/") in verified_lookup) or is_data
+            matched_asset = verified_lookup.get(src) or verified_lookup.get(src.rstrip("/"))
+            is_verified = (matched_asset is not None) or is_data
 
             if not is_verified:
                 broken_replaced += 1
@@ -191,33 +287,72 @@ def sanitize_and_harden_block(
                 additions.append("max-width:100%")
             if "height:" not in existing_style.lower():
                 additions.append("height:auto")
+
+            # Deterministic logo polarity guard: rescue dark transparent logos on dark headers
+            # (and white transparent logos on light headers) across all email clients including Outlook.
+            if matched_asset and matched_asset.visual_tone in (
+                "dark_on_transparent",
+                "light_on_transparent",
+            ):
+                effective_bg = _resolve_effective_bg_hex(el, ds.palette.background.hex)
+                bg_lum = relative_luminance(effective_bg)
+                needs_light_pill = (
+                    matched_asset.visual_tone == "dark_on_transparent" and bg_lum < 0.22
+                )
+                needs_dark_pill = (
+                    matched_asset.visual_tone == "light_on_transparent" and bg_lum > 0.72
+                )
+                if needs_light_pill or needs_dark_pill:
+                    pill_bg = "#F8FAFC" if needs_light_pill else "#141414"
+                    additions.append(f"background-color:{pill_bg}")
+                    if "padding" not in existing_style.lower():
+                        additions.append("padding:6px 14px")
+                    if "border-radius" not in existing_style.lower():
+                        additions.append("border-radius:6px")
+
             if additions:
                 sep = ";" if existing_style and not existing_style.endswith(";") else ""
                 el["style"] = f"{existing_style}{sep}{';'.join(additions)};"
 
-        # Deterministic inline contrast check where both fg and bg are declared on the element
+        # Deterministic ancestor-aware WCAG contrast check across direct text nodes
+        has_direct_text = any(
+            isinstance(child, NavigableString)
+            and not isinstance(child, Comment)
+            and child.strip()
+            for child in el.children
+        )
         style_str = str(el.get("style", ""))
-        if style_str and el.get_text(strip=True):
-            fg_m = STYLE_COLOR_RE.search(style_str)
-            bg_m = STYLE_BG_RE.search(style_str)
-            if fg_m and bg_m:
-                fg_hex = _parse_css_color(fg_m.group(1))
-                bg_hex = _parse_css_color(bg_m.group(1))
-                if fg_hex and bg_hex:
-                    ratio = contrast_ratio(fg_hex, bg_hex)
-                    min_contrast = ratio if min_contrast is None else min(min_contrast, ratio)
-                    if ratio < 4.5:
-                        issues.append(
-                            QAIssue(
-                                severity="warning",
-                                code="LOW_CONTRAST",
-                                block_id=block.block_id,
-                                message=(
-                                    f"Contrast {ratio}:1 ({fg_hex} on {bg_hex}) in '{block.block_id}' "
-                                    "is below WCAG AA (4.5:1)."
-                                ),
-                            )
+        has_explicit_pair = bool(
+            style_str
+            and el.get_text(strip=True)
+            and STYLE_COLOR_RE.search(style_str)
+            and STYLE_BG_RE.search(style_str)
+        )
+        if has_direct_text or has_explicit_pair:
+            fallback_fg = (
+                default_link_fg
+                if el.name == "a" or el.find_parent("a") is not None
+                else ds.palette.text_primary.hex
+            )
+            fg_hex = _resolve_effective_fg_hex(el, fallback_fg)
+            bg_hex = _resolve_effective_bg_hex(el, ds.palette.background.hex)
+            if fg_hex and bg_hex:
+                ratio = contrast_ratio(fg_hex, bg_hex)
+                min_contrast = ratio if min_contrast is None else min(min_contrast, ratio)
+                min_required = 3.0 if _is_large_wcag_text(el) else 4.5
+                if ratio < min_required and (fg_hex, bg_hex) not in seen_low_contrast:
+                    seen_low_contrast.add((fg_hex, bg_hex))
+                    issues.append(
+                        QAIssue(
+                            severity="warning",
+                            code="LOW_CONTRAST",
+                            block_id=block.block_id,
+                            message=(
+                                f"Contrast {ratio}:1 ({fg_hex} on {bg_hex}) in '{block.block_id}' "
+                                f"is below WCAG AA ({min_required}:1)."
+                            ),
                         )
+                    )
 
     cleaned_html = "".join(str(child) for child in body.contents).strip()
 
@@ -280,6 +415,12 @@ def compile_email_document(
     safe_preheader = html_lib.escape(envelope.preheader_text or "")
     preheader_spacer = "&#847; &zwnj; &nbsp; " * 28
 
+    default_link_color = (
+        ds.palette.primary.hex
+        if contrast_ratio(ds.palette.primary.hex, ds.palette.background.hex) >= 4.5
+        else ds.palette.text_primary.hex
+    )
+
     # Outer canvas slightly differentiated from inner email background on light themes
     outer_bg = (
         ds.palette.background.hex
@@ -330,7 +471,7 @@ def compile_email_document(
       text-decoration: none;
     }}
     a {{
-      color: {ds.palette.primary.hex};
+      color: {default_link_color};
     }}
     @media only screen and (max-width: 620px) {{
       .email-container {{

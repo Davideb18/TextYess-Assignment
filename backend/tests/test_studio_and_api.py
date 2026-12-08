@@ -278,6 +278,33 @@ def test_fastapi_routes_and_export(tmp_path) -> None:
         assert state.status_code == 200
         assert state.json()["current_document"] is None
 
+        # Verify SPA catch-all never allows URL-encoded path traversal outside dist/
+        trav = client.get("/..%2f..%2fpyproject.toml")
+        assert "[project]" not in trav.text
+
+        # Verify standalone HTML export handles non-Latin-1 punctuation in brand_name without HTTP 500
+        from app.schemas.email_document import EmailBlock, EmailEnvelope
+        from app.services.email_compiler import compile_email_document
+
+        unicode_brand = brand.model_copy(update={"brand_name": "Maison L\u2019Or\u00e9al \u2014 Paris"})
+        app.state.db.save_brand(unicode_brand)
+        doc = compile_email_document(
+            EmailEnvelope(subject_line="Bonjour"),
+            [
+                EmailBlock(
+                    block_id="hero-1",
+                    block_type="hero",
+                    label="Hero",
+                    html_fragment="<table><tr><td>Bonjour Paris</td></tr></table>",
+                )
+            ],
+            unicode_brand,
+        )
+        app.state.db.save_email_version(sess_id, doc)
+        exp = client.get(f"/api/sessions/{sess_id}/export")
+        assert exp.status_code == 200
+        assert 'filename="maison-loreal-paris-v1.html"' in exp.headers.get("content-disposition", "")
+
 
 def test_target_block_id_injects_strict_scope_lock(tmp_path) -> None:
     db = Database(str(tmp_path / "target_lock.db"))
@@ -480,3 +507,97 @@ async def test_mid_stream_drop_resumes_remaining_blocks_without_duplicates(tmp_p
     saved = db.get_email_version(sess.session_id, 1)
     assert saved is not None
     assert [b.block_id for b in saved.blocks] == ["header-1", "hero-2", "footer-brand"]
+
+
+async def test_historical_base_version_patch_branches_into_v3_without_overwriting_v2(tmp_path) -> None:
+    db = Database(str(tmp_path / "branch.db"))
+    brand = _seed_brand(db)
+    sess = db.create_session(brand.brand_id)
+    from app.schemas.email_document import EmailBlock, EmailEnvelope
+    from app.services.email_compiler import compile_email_document
+
+    v1 = compile_email_document(
+        EmailEnvelope(subject_line="V1 Subject"),
+        [
+            EmailBlock(
+                block_id="hero-1",
+                block_type="hero",
+                label="Hero",
+                html_fragment="<table><tr><td>V1 Hero</td></tr></table>",
+            ),
+            EmailBlock(
+                block_id="offer-1",
+                block_type="offer_banner",
+                label="Offer",
+                html_fragment="<table><tr><td>V1 Offer 20%</td></tr></table>",
+            ),
+        ],
+        brand,
+        version=1,
+    )
+    db.save_email_version(sess.session_id, v1)
+
+    v2 = compile_email_document(
+        EmailEnvelope(subject_line="V2 Subject"),
+        [
+            EmailBlock(
+                block_id="hero-1",
+                block_type="hero",
+                label="Hero",
+                html_fragment="<table><tr><td>V2 Hero</td></tr></table>",
+            ),
+            EmailBlock(
+                block_id="offer-1",
+                block_type="offer_banner",
+                label="Offer",
+                html_fragment="<table><tr><td>V2 Offer 50%</td></tr></table>",
+            ),
+        ],
+        brand,
+        version=2,
+    )
+    db.save_email_version(sess.session_id, v2)
+
+    class _PatchFromV1Client:
+        async def stream_chat_completion(self, *, model: str, messages, **kwargs):
+            ndjson = "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "op": "upsert_block",
+                            "block_id": "hero-1",
+                            "block_type": "hero",
+                            "label": "Hero",
+                            "html_fragment": "<table><tr><td>V3 Hero branched from V1</td></tr></table>",
+                        }
+                    ),
+                    json.dumps({"op": "assistant_message", "text": "Patched from v1 into v3."}),
+                ]
+            )
+            yield OpenRouterStreamEvent(kind="text", text=ndjson)
+            yield OpenRouterStreamEvent(
+                kind="usage",
+                model=model,
+                usage={"prompt_tokens": 500, "completion_tokens": 120, "total_tokens": 620, "cost": 0.0002},
+            )
+            yield OpenRouterStreamEvent(kind="done")
+
+    _ = [
+        ev
+        async for ev in stream_studio_turn(
+            db=db,
+            session_id=sess.session_id,
+            user_message="Update hero from v1",
+            base_version=1,
+            client=_PatchFromV1Client(),  # type: ignore[arg-type]
+        )
+    ]
+
+    assert db.list_email_versions(sess.session_id) == [1, 2, 3]
+    kept_v2 = db.get_email_version(sess.session_id, 2)
+    branched_v3 = db.get_email_version(sess.session_id, 3)
+    assert kept_v2 is not None and "V2 Offer 50%" in kept_v2.compiled_html
+    assert branched_v3 is not None
+    # Offer block in v3 came from v1 (20%), not v2 (50%), while hero has the new v3 edit
+    assert "V1 Offer 20%" in branched_v3.compiled_html
+    assert "V3 Hero branched from V1" in branched_v3.compiled_html

@@ -126,6 +126,9 @@ class SourceConflict(BaseModel):
     resolved_by_user: bool = False
 
 
+AssetVisualTone = Literal["dark_on_transparent", "light_on_transparent", "opaque_or_mixed"]
+
+
 class BrandAsset(BaseModel):
     asset_id: str
     role: Literal["logo", "hero", "product", "lifestyle", "other"] = "other"
@@ -133,6 +136,7 @@ class BrandAsset(BaseModel):
     alt_text: str = ""
     width: int | None = None
     height: int | None = None
+    visual_tone: AssetVisualTone | None = None
     source: SourceType = "live_website"
     verified: bool = True
 
@@ -155,7 +159,7 @@ class SourceDocumentSummary(BaseModel):
 
 
 class DesignSystemDraft(BaseModel):
-    """Schema passed directly to Gemini Interactions API response_format.
+    """Schema used for OpenRouter multimodal Design System JSON synthesis.
 
     Kept free of server-generated metadata (UUIDs, timestamps, verified assets,
     learned preferences) so structured output stays compact and reliable.

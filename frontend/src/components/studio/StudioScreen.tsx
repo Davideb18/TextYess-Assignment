@@ -140,6 +140,8 @@ export function StudioScreen({
   const abortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const brandRef = useRef<DesignSystem>(brand);
+  brandRef.current = brand;
 
   // Load sessions for the brand
   useEffect(() => {
@@ -170,6 +172,11 @@ export function StudioScreen({
   useEffect(() => {
     if (!sessionId) return;
     let active = true;
+    setChatTargets([]);
+    setError(null);
+    setVerifyError(null);
+    setLastFailedPrompt(null);
+    setLiveConflictNotes([]);
     (async () => {
       const state = await getSessionState(sessionId);
       if (!active) return;
@@ -328,10 +335,16 @@ export function StudioScreen({
             setLiveConflictNotes((prev) => [...prev, String(data.note || "")]);
           } else if (eventName === "preference.learned") {
             const pref = data.preference as unknown as LearnedPreference;
-            onBrandUpdated({
-              ...brand,
-              learned_preferences: [...brand.learned_preferences, pref],
-            });
+            const norm = pref.rule.trim().toLowerCase();
+            const latestBrand = brandRef.current;
+            if (!latestBrand.learned_preferences.some((p) => p.rule.trim().toLowerCase() === norm)) {
+              const nextBrand: DesignSystem = {
+                ...latestBrand,
+                learned_preferences: [...latestBrand.learned_preferences, pref],
+              };
+              brandRef.current = nextBrand;
+              onBrandUpdated(nextBrand);
+            }
           } else if (eventName === "turn.completed") {
             const assistantMsg = data.message as unknown as ChatMessage;
             const finalDoc = data.document as unknown as EmailDocument | null;
@@ -356,7 +369,8 @@ export function StudioScreen({
           }
         },
         controller.signal,
-        activeTargets.map((t) => t.blockId)
+        activeTargets.map((t) => t.blockId),
+        selectedVersion
       );
     } catch (err) {
       if ((err as Error).name !== "AbortError") {
