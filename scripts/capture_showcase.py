@@ -81,8 +81,8 @@ async def run_brand_case(
     v2 = db.get_email_version(session.session_id, version=2) or db.get_email_version(session.session_id)
     render_res = None
     if v2:
-        print(f"==> [{slug}] Verifying 600px/375px Chromium render...")
-        render_res = await verify_email_render(v2, ds, include_visual_audit=False)
+        print(f"==> [{slug}] Verifying 600px/375px Chromium render + visual QA...")
+        render_res = await verify_email_render(v2, ds, include_visual_audit=True)
 
     return {
         "slug": slug,
@@ -100,6 +100,14 @@ async def run_brand_case(
             "desktop_overflow_px": render_res.desktop_overflow_px,
             "mobile_overflow_px": render_res.mobile_overflow_px,
             "broken_images": render_res.broken_image_count,
+            "visual_score_1_to_5": render_res.visual_audit.visual_score_1_to_5
+            if render_res.visual_audit
+            else None,
+            "on_brand": render_res.visual_audit.on_brand if render_res.visual_audit else None,
+            "audit_cost_usd": render_res.audit_usage.estimated_cost_usd
+            if render_res.audit_usage
+            else 0.0,
+            "audit_model": render_res.audit_usage.model if render_res.audit_usage else None,
         }
         if render_res
         else None,
@@ -163,29 +171,32 @@ async def main() -> None:
         print("Error: OPENROUTER_API_KEY must be set in .env or environment before running capture_showcase.py.")
         sys.exit(1)
 
-    db_path = BACKEND_DIR / "data" / "email_agent.db"
-    db = Database(str(db_path))
+    import tempfile
 
-    cases = [
-        await run_brand_case(
-            db,
-            slug="velasca",
-            url="https://it.velasca.com",
-            pdf_path=FIXTURES_DIR / "sample_brand_guideline_conflict.pdf",
-            initial_prompt="Genera un'email per il Black Friday con il 20% di sconto sulle nostre scarpe artigianali.",
-            followup_prompt="Portalo al 30%, aggiungi urgenza elegante per le ultime 24 ore e non usare mai emoji negli oggetti.",
-        ),
-        await run_brand_case(
-            db,
-            slug="nothing",
-            url="https://nothing.tech",
-            pdf_path=None,
-            initial_prompt="Generate a product launch email introducing a limited Black Friday 20% offer on our latest audio gear.",
-            followup_prompt="Make it 30% off for the final 12 hours and tighten the hero CTA to two words.",
-        ),
-    ]
+    with tempfile.TemporaryDirectory(prefix="textyess_showcase_") as tmpdir:
+        db_path = Path(tmpdir) / "showcase.db"
+        db = Database(str(db_path))
 
-    await capture_ui_screenshots(db_path, cases)
+        cases = [
+            await run_brand_case(
+                db,
+                slug="velasca",
+                url="https://it.velasca.com",
+                pdf_path=FIXTURES_DIR / "sample_brand_guideline_conflict.pdf",
+                initial_prompt="Genera un'email per il Black Friday con il 20% di sconto sulle nostre scarpe artigianali.",
+                followup_prompt="Portalo al 30%, aggiungi urgenza elegante per le ultime 24 ore e non usare mai emoji negli oggetti.",
+            ),
+            await run_brand_case(
+                db,
+                slug="nothing",
+                url="https://nothing.tech",
+                pdf_path=None,
+                initial_prompt="Generate a product launch email introducing a limited Black Friday 20% offer on our latest audio gear.",
+                followup_prompt="Make it 30% off for the final 12 hours and tighten the hero CTA to two words.",
+            ),
+        ]
+
+        await capture_ui_screenshots(db_path, cases)
 
     metrics_path = ASSETS_DIR / "benchmark_metrics.json"
     metrics_path.write_text(json.dumps(cases, indent=2, ensure_ascii=False), encoding="utf-8")
